@@ -27,6 +27,10 @@ class Transport(Exception):
     """不知道请求是否到达网关（超时、断连、5xx）。下单只能用同一请求重放，绝不换号。"""
 
 
+class ReconciliationPending(Exception):
+    """Read-only account valuation awaits execution refresh; never a POST retry signal."""
+
+
 class Refused(Exception):
     """网关明确拒绝（4xx）。action 见 classify()。"""
 
@@ -99,6 +103,11 @@ class GateClient:
             raise Transport(f"{method} {path}: HTTP {status}")
         if not 200 <= status < 300:
             reason = _reason(payload)
+            if (method == "GET" and path == f"/strategy-accounts/{self.strategy_id}"
+                    and status == 409 and any(message in reason for message in (
+                        "pending snapshot quantity requires execution reconciliation before valuation",
+                        "broker/strategy owned shares differ; manual reconciliation needed"))):
+                raise ReconciliationPending("ACCOUNT_RECONCILIATION_PENDING")
             raise Refused(status, reason, classify(status, reason))
         return payload
 

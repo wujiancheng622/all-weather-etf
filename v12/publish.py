@@ -184,7 +184,7 @@ def prepare_market(settings, notices, day, out, *, fetch=history_bars, now=None)
     return session
 
 
-def build_plan(inputs, notices, view, now):
+def build_plan(inputs, notices, view, now, *, opening_receipt=None):
     root = Path(inputs)
     session = read(root / "session.json")
     settings = read(root / "settings.json")
@@ -210,10 +210,10 @@ def build_plan(inputs, notices, view, now):
     observed = datetime.fromtimestamp(view["broker_observation_at"], CN)
     if (
         not datetime.combine(date.fromisoformat(ref), time(15), CN) <= cutoff <= now
-        or str(observed.date()) != ref
-        or observed.time() < time(15)
         or observed > now
     ):
+        raise ValueError("Expected a completed closing observation")
+    if opening_receipt is None and (str(observed.date()) != ref or observed.time() < time(15)):
         raise ValueError("Expected a completed closing observation")
     panel = pd.read_csv(root / "returns.csv", index_col=0)
     if list(panel.index) != dates:
@@ -230,6 +230,10 @@ def build_plan(inputs, notices, view, now):
         raise ValueError("Closing prices and strategy closing NAV disagree")
     if acct.nav <= 0:
         raise ValueError("A positive strategy closing NAV is required")
+    opening = None
+    if opening_receipt is not None:
+        from .opening import initial_reference
+        opening = initial_reference(opening_receipt, ref, day, observed, now, acct, view)
     amounts = {}
     sides = {}
     scale = D(str(signal["scale"]))
@@ -259,6 +263,8 @@ def build_plan(inputs, notices, view, now):
         next_events=next_events,
         **signal,
     )
+    if opening is not None:
+        payload.update(reference_kind="INITIAL_CASH", opening_reference=opening)
     return {**payload, "plan_id": digest(payload)}
 
 
@@ -339,6 +345,11 @@ def load_plan(path, today):
             or side != plan["sides"][c]
         ):
             raise ValueError("Inconsistent frozen target or intent")
+    if "opening_reference" in plan:
+        from .opening import check_published_opening
+        check_published_opening(plan)
+    elif "reference_kind" in plan:
+        raise ValueError("Reference kind without its initialization evidence")
     return plan if plan["execute_date"] == today else None
 
 
@@ -355,7 +366,10 @@ def main():
     src = pub.add_mutually_exclusive_group(required=True)
     src.add_argument("--closing-view", help="Previously captured simulation closing view")
     src.add_argument("--read-simulator", action="store_true")
+    pub.add_argument("--opening-receipt", help="New 500000-CNY cash-account allocation receipt; live simulation read required")
     a = ap.parse_args()
+    if getattr(a, "opening_receipt", None) and not a.read_simulator:
+        ap.error("--opening-receipt requires --read-simulator, not a hand-edited closing view")
     notices = read(a.notices)
     if a.action == "prepare":
         fetch = (
@@ -370,10 +384,13 @@ def main():
             check_health(gate, False)
             if gate.intents():
                 raise ValueError("Closing account has pending intents")
+            if a.opening_receipt and (gate.orders() or gate.trades()):
+                raise ValueError("Opening account already has order/trade history")
             view = gate.view()
         else:
             view = read(a.closing_view)
-        plan = build_plan(a.inputs, notices, view, datetime.now(CN))
+        plan = build_plan(a.inputs, notices, view, datetime.now(CN),
+                          opening_receipt=read(a.opening_receipt) if a.opening_receipt else None)
         publish(a.output, plan)
         print(plan["plan_id"])
 

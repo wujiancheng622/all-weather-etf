@@ -194,9 +194,13 @@ def scan(path, through, baseline, fetch=fetch_public, now=None):
             item = current or before
             changed = before is not None and (not current or before["revision"] != current["revision"])
             fresh = before is None and (item["date"] > baseline or bool(previous))
-            if item["kind"] == "notice" and item["date"] > str(when.date()):
-                raise ValueError("Future announcement publication date")
-            if not (changed or fresh):
+            # Indexes can list a Monday-dated notice on Sunday evening. Keep
+            # the reported date, but BLOCK planning until its public availability
+            # is explicitly reviewed. Never silently change it to yesterday.
+            future_date = item["kind"] == "notice" and item["date"] > str(when.date())
+            rev = digest([key, current["revision"] if current else "removed"])
+            date_review = future_date and not decisions.get(rev, {}).get("public_available_at")
+            if not (changed or fresh or date_review):
                 continue
             changes.append(
                 dict(
@@ -206,12 +210,13 @@ def scan(path, through, baseline, fetch=fetch_public, now=None):
                     date=item["date"],
                 )
             )
-            if not (item["relevant"] or (before and before["relevant"])):
+            if not (item["relevant"] or (before and before["relevant"]) or date_review):
                 continue
-            rev = digest([key, current["revision"] if current else "removed"])
             for stale in [r for r, p in pending.items() if p["id"] == key and r != rev]:
                 del pending[stale]
             pending[rev] = dict(id=key, change="removed" if not current else "review", item=item)
+            if date_review:
+                pending[rev].update(publication_date_review=True, discovered_at=when.isoformat())
         state.update(
             entries=entries,
             pending=pending,
@@ -239,6 +244,8 @@ def reviewed_actions(state, through, as_of):
     for decision in state.get("decisions", {}).values():
         if stamp(decision["reviewed_at"]) > as_of:
             raise ValueError("Future notice review")
+        if decision.get("public_available_at") and stamp(decision["public_available_at"]) > as_of:
+            raise ValueError("Notice not publicly available at requested time")
         event = decision.get("event")
         if event:
             key = (event["key"], event.get("ex_date") or event["effective_date"])
@@ -266,6 +273,13 @@ def review(path, records, now=None):
             ref = urlsplit(record["official_source"])
             if ref.scheme != "https" or not ref.hostname or not record.get("note"):
                 raise ValueError("Document the official terms or exclusion reason")
+            available = None
+            if candidate.get("publication_date_review"):
+                if not record.get("public_available_at"):
+                    raise ValueError("Future-dated notice needs explicit public-availability evidence")
+                available = stamp(record["public_available_at"])
+                if not stamp(candidate["discovered_at"]) <= available <= when:
+                    raise ValueError("Public availability cannot be backdated or lie in the future")
             event = record.get("event")
             if record["decision"] == "accept":
                 inv = {v: k for k, v in CODES.items()}
@@ -307,6 +321,9 @@ def review(path, records, now=None):
                 official_source=ref.geturl(),
                 note=record["note"],
             )
+            if available is not None:
+                state["decisions"][rev].update(public_available_at=available.isoformat(),
+                                              reported_publication_date=item["date"])
             del state["pending"][rev]
         save(path, state)
 

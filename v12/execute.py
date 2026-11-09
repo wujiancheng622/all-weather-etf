@@ -13,9 +13,10 @@ from .announcements import read, terms_identity
 from .config import CODES, digest
 from .events import CN
 from .gate.account import Account, D, QDII, buy_reserve, fee_ceiling, money
-from .gate.client import GateClient
+from .gate.client import GateClient, ReconciliationPending
 from .gate.order_loop import Leg, OrderLoop, Skip, StateFile, Stop, Wait, exclusive_run
 from .gate.trial import TrialAuthorization
+from .gate.continuation import QdiiOpeningAuthorization
 from .publish import load_plan
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/execution.json"
@@ -98,7 +99,7 @@ def tick_price(value, step):
     return snapped
 
 
-def quote(gate, code, side, settings, now):
+def quote(gate, code, side, settings, now, *, counterparty_buy=False):
     detail = gate.instrument(code)
     tick = gate.tick(code)
     instant = now()
@@ -107,13 +108,17 @@ def quote(gate, code, side, settings, now):
     status = detail.get("InstrumentStatus")
     if (
         type(status) is not int
-        or status > 0
+        or (status > 0 and code not in QDII)
         or type(detail.get("VolumeMultiple")) is not int
         or detail["VolumeMultiple"] != 1
         or type(tick.get("stockStatus")) is not int
         or tick["stockStatus"] != 3
         or tick.get("openInt") != 13
-        or (detail.get("IsTrading") is not None and detail["IsTrading"] is not True)
+        # Match the existing gateway's cash-ETF contract. Instrument-detail
+        # IsTrading is false even for actively updating ETFs on this feed; it
+        # is NOT a live-session flag. Unknown types still block. Suspension,
+        # session, source time, depth and exchange-band checks remain decisive.
+        or (detail.get("IsTrading") is not None and type(detail["IsTrading"]) is not bool)
     ):
         raise Wait("MARKET_STATE_UNVERIFIED")
     if type(tick.get("time")) not in (float, int):
@@ -148,10 +153,11 @@ def quote(gate, code, side, settings, now):
         raise Wait("BOOK_OUTSIDE_BAND")
     if (side == "BUY" and ask >= upper) or (side == "SELL" and bid <= lower):
         raise Wait("EXECUTION_AT_PRICE_LIMIT")
-    anchor = (ask if side == "BUY" else bid) if code in QDII else tick_price(tick.get("open"), step)
+    use_counterparty = code in QDII or (counterparty_buy and side == 'BUY')
+    anchor = (ask if side == "BUY" else bid) if use_counterparty else tick_price(tick.get("open"), step)
     bps = settings.buy_limit_bps if side == "BUY" else -settings.sell_limit_bps
     rounding = ROUND_FLOOR if side == "BUY" else ROUND_CEILING
-    if code not in QDII:
+    if not use_counterparty:
         rounding = ROUND_CEILING if side == "BUY" else ROUND_FLOOR
     limit = min(
         upper, max(lower, (anchor * (1 + D(bps) / 10000) / step).quantize(D(1), rounding) * step)
@@ -160,7 +166,7 @@ def quote(gate, code, side, settings, now):
         code=code,
         source_at=qt.isoformat(),
         raw_open=str(anchor),
-        anchor_kind="counterparty" if code in QDII else "open",
+        anchor_kind="counterparty_one_time_opening" if counterparty_buy else "counterparty" if code in QDII else "open",
         ask=str(ask),
         bid=str(bid),
         limit=str(limit),
@@ -182,6 +188,8 @@ class Planner:
         self.shares = plan["reference_shares"].copy()
         self.reference = {c: money(p, c) for c, p in plan["prices"].items()}
         self.goals = {c: money(v, c) for c, v in plan["amounts"].items()}
+        self.confirmed_progress_debit = D(0)
+        self.counterparty_buy_codes = frozenset()
         for event in plan["next_events"]:
             code = CODES[event["key"]]
             if "effective_date" in event:
@@ -192,7 +200,12 @@ class Planner:
                 self.reference[code] -= money(event["cash_per_actual_share"], "dividend")
 
     def account(self, view=None):
-        view = self.gate.view() if view is None else view
+        try:
+            view = self.gate.view() if view is None else view
+        except ReconciliationPending:
+            # Let the existing order loop refresh its known working orders first.
+            # No guessed balance, reservation release or new request identity.
+            raise Wait("ACCOUNT_RECONCILIATION_PENDING") from None
         if self.gate.write and view.get("trading_enabled") is not True:
             raise Stop("Strategy ledger trading is disabled")
         acct = Account.parse(view)
@@ -229,7 +242,7 @@ class Planner:
         stamp = snap.get("time")
         return (
             type(status) is int
-            and status <= 0
+            # For these two QDII ETFs, metadata counts persist after resumption.
             and snap.get("stockStatus") == 3
             and snap.get("openInt") == 13
             and type(stamp) in (int, float)
@@ -249,6 +262,7 @@ class Planner:
             money(self.plan["prices"][c], c) * q for c, q in self.plan["reference_shares"].items()
         )
         expected_credit = D(self.plan["reference_nav"]) - prior_securities
+        expected_credit -= self.confirmed_progress_debit
         for e in self.plan["next_events"]:
             if "ex_date" not in e:
                 continue
@@ -303,7 +317,8 @@ class Planner:
         expected = self.shares[c] + filled * (1 if side == "BUY" else -1)
         if acct.quantities[c] != expected:
             raise Stop(f"{c}: unaccounted holding change")
-        price, facts = quote(self.gate, c, side, self.cfg, self.now)
+        price, facts = quote(self.gate, c, side, self.cfg, self.now,
+                             counterparty_buy=c in self.counterparty_buy_codes)
         facts["reference_close"] = str(self.reference[c])
         facts["ask_vs_reference"] = str(D(facts["ask"]) / self.reference[c] - 1)
         need = lots(self.goals[c], price, acct.quantities[c], side)
@@ -408,10 +423,23 @@ def execute(
     mail=None,
     deliver=None,
     trial=None,
+    scope=None,
+    resume_unsubmitted=False,
+    only_codes=None,
 ):
     if mode not in ("dry-run", "send", "trial-send"):
         raise ValueError("Explicit dry-run, send or trial-send required")
     sending = mode != "dry-run"
+    if only_codes is not None:
+        if scope is None or not isinstance(only_codes,(list,tuple,set,frozenset)) or not only_codes:
+            raise ValueError('Explicit nonempty code subset requires an opening scope')
+        if not set(only_codes)<=scope.allowed_codes:
+            raise ValueError('Code subset exceeds the opening authorization')
+    if resume_unsubmitted and (scope is None or mode != "send"):
+        raise ValueError("Explicit unsubmitted-leg continuation requires QDII send scope")
+    if scope is not None and (not isinstance(scope, QdiiOpeningAuthorization)
+                              or trial is not None or mode == "trial-send"):
+        raise ValueError("Separate QDII opening scope requires dry-run or send")
     if (mode == "trial-send" and not isinstance(trial, TrialAuthorization)) or (
         trial is not None and (not isinstance(trial, TrialAuthorization) or mode == "send")
     ):
@@ -430,16 +458,22 @@ def execute(
         return {"status": "NOTHING_TO_DO", "execute_date": today}
     raw = config if config is not None else read(DEFAULT_CONFIG)
     cfg = Settings.load(raw)
-    state_folder = trial.folder if trial is not None else folder
+    state_folder = scope.folder if scope is not None else trial.folder if trial is not None else folder
     path = state_folder / "execution_state.json"
     identity = dict(day=today, strategy="v12", plan_id=plan["plan_id"], config=digest(raw))
     if trial is not None:
         identity["trial"] = trial.identity
+    if scope is not None:
+        identity[scope.identity_key] = scope.identity
+        payload_scope = scope.identity
     payload = dict(
         execute_date=today, mode=mode, status="STARTED", plan_id=plan["plan_id"], legs={}, requests={}
     )
     if trial is not None:
         payload.update(scope="ONE_DOMESTIC_ETF_ONE_ORDER", authorization=trial.identity,
+                       authorization_journal=str(path))
+    if scope is not None:
+        payload.update(scope=scope.scope_name, authorization=payload_scope,
                        authorization_journal=str(path))
     with exclusive_run(state_folder):
         output = folder / ("recovery" if sending and path.exists() else mode)
@@ -452,6 +486,8 @@ def execute(
             check_notices(notices, plan, now)
             if request is not None and trial is not None:
                 trial.check_submit(request, state)
+            if request is not None and scope is not None:
+                scope.check_submit(request, state, planner)
 
         try:
             existing = path.exists()
@@ -468,7 +504,17 @@ def execute(
             gate = client_factory()
             check_health(gate, sending)
             planner = Planner(gate, plan, cfg, now)
-            if sending and existing:
+            if scope is not None:
+                planner.shares, planner.confirmed_progress_debit = scope.progress(gate, plan, raw)
+                planner.counterparty_buy_codes = scope.counterparty_buy_codes
+            attempted_codes = set()
+            if resume_unsubmitted:
+                if not existing or not state.data["requests"]:
+                    raise Stop("No prior QDII requests to reconcile for explicit continuation")
+                OrderLoop(gate, state, None, now=now, sleep=sleep,
+                          cancel_check=planner.cancel_check).drain(cutoff)
+                attempted_codes = scope.confirmed_progress(planner, state)
+            if sending and existing and not resume_unsubmitted and (scope is None or state.data["requests"]):
                 OrderLoop(
                     gate, state, None, now=now, sleep=sleep, cancel_check=planner.cancel_check
                 ).drain(cutoff)
@@ -482,11 +528,20 @@ def execute(
                     except Skip as exc:
                         legs = []
                         payload["message"] = str(exc)
+                if scope is not None:
+                    legs = scope.select(legs)
+                    legs = [leg for leg in legs if leg.code not in attempted_codes]
+                    if only_codes is not None:
+                        legs = [leg for leg in legs if leg.code in only_codes]
 
                 def make_request(leg, attempt, filled=0, remaining=None):
                     if trial is not None:
                         return trial.make_request(planner, leg, attempt, filled, remaining)
-                    return planner.make_request(leg, attempt, filled, remaining)
+                    request, facts = planner.make_request(leg, attempt, filled, remaining)
+                    if scope is not None:
+                        rid = scope.request_id(leg, attempt)
+                        request.update(request_id=rid, order_remark=rid)
+                    return request, facts
                 if mode == "dry-run":
                     for leg in legs:
                         try:
@@ -499,10 +554,12 @@ def execute(
                     payload["status"] = "DRY_RUN"
                 else:
                     state = StateFile(path, identity)
-                    state.data["opening"] = dict(
+                    opening_snapshot = dict(
                         quantities=opening.quantities,
                         cash_plus_receivable=str(opening.cash + opening.receivable),
                     )
+                    if not resume_unsubmitted:
+                        state.data["opening"] = opening_snapshot
                     state.save()
                     results = OrderLoop(
                         gate,
@@ -537,6 +594,11 @@ def execute(
                     )
                     if any(r.status == "UNRESOLVED" for r in results.values()):
                         payload["status"] = "STOPPED"
+                    if resume_unsubmitted and payload["status"] == "COMPLETE" and any(
+                        not entry.get("last") or entry["last"].get("filled") != entry["request"]["volume"]
+                        for entry in state.data["requests"].values()
+                    ):
+                        payload["status"] = "INCOMPLETE"
                     if trial is not None and payload["status"] != "STOPPED":
                         payload["status"] = (
                             "TRIAL_COMPLETE" if results and all(r.status == "FILLED" for r in results.values())
@@ -566,6 +628,13 @@ def execute(
             if state is not None:
                 payload["requests"] = state.data["requests"]
                 report.reconcile(payload, gate.trades())
+                if scope is not None:
+                    submitted={entry['request']['stock_code'] for entry in state.data['requests'].values()}
+                    submitted.update(row['code'] for row in payload['legs'].values()
+                                     if row.get('status')=='SATISFIED' and row.get('reason')=='TARGET_REACHED')
+                    payload['not_submitted_in_scope']=sorted(scope.allowed_codes-submitted)
+                    if payload['status']=='COMPLETE' and payload['not_submitted_in_scope']:
+                        payload.update(status='INCOMPLETE',message='SCOPED_LEGS_NOT_SUBMITTED')
                 if sending:
                     if gate.intents() or end.reserved or end.unsettled:
                         payload["reconciliation"] = {"status": "UNSETTLED"}

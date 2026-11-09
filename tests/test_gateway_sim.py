@@ -210,8 +210,9 @@ class Sim:
                     time=(self.clock.now().timestamp() - age) * 1000,
                     open=5.0,
                     lastPrice=5.0,
-                    openInt=13,
-                    stockStatus=3,
+                    # Live halt ticks differ from retained metadata day counts.
+                    openInt=1 if code in self.halted else 13,
+                    stockStatus=7 if code in self.halted else 3,
                     bidPrice=[5.0],
                     askPrice=[self.asks.get(code, 5.0)],
                     bidVol=[10],
