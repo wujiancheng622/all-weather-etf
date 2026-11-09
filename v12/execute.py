@@ -426,6 +426,7 @@ def execute(
     scope=None,
     resume_unsubmitted=False,
     only_codes=None,
+    admission_check=None,
 ):
     if mode not in ("dry-run", "send", "trial-send"):
         raise ValueError("Explicit dry-run, send or trial-send required")
@@ -484,6 +485,8 @@ def execute(
 
         def submission_check(request=None):
             check_notices(notices, plan, now)
+            if admission_check is not None:
+                admission_check()
             if request is not None and trial is not None:
                 trial.check_submit(request, state)
             if request is not None and scope is not None:

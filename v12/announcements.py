@@ -10,8 +10,12 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time as wallclock
+import ssl
+from http.client import IncompleteRead
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from urllib.error import URLError,HTTPError
 
 from .config import CODES, digest
 from .events import CN, stamp
@@ -75,11 +79,21 @@ def fetch_public(url):
     request = Request(
         url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/"}
     )
-    with urlopen(request, timeout=25) as response:
-        data = response.read(16 * 1024 * 1024 + 1)
-    if not 0 < len(data) <= 16 * 1024 * 1024:
-        raise ValueError("Invalid notice response size")
-    return data
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=25) as response:
+                data = response.read(16 * 1024 * 1024 + 1)
+                expected=response.headers.get('Content-Length')
+                if expected and int(expected)!=len(data):
+                    raise IncompleteRead(data,max(0,int(expected)-len(data)))
+            if not 0 < len(data) <= 16 * 1024 * 1024:
+                raise ValueError("Invalid notice response size")
+            return data
+        except (URLError,TimeoutError,ConnectionError,IncompleteRead) as exc:
+            if isinstance(exc,HTTPError) and exc.code not in (408,500,502,503,504):raise
+            if isinstance(getattr(exc,'reason',None),ssl.SSLCertVerificationError):raise
+            if attempt==2:raise
+            wallclock.sleep(attempt+1)
 
 
 def economic_tables(raw):
@@ -141,8 +155,19 @@ def fund_index(code, fetch):
     else:
         raise ValueError(f"{code}: page limit exceeded")
     url = f"https://fundf10.eastmoney.com/fhsp_{code[:6]}.html"
-    tables = economic_tables(fetch(url))
-    if tables != economic_tables(fetch(url)):
+    previous = None
+    for attempt in range(4):
+        try:
+            tables = economic_tables(fetch(url))
+        except (ValueError,UnicodeError):
+            previous=None
+            wallclock.sleep(.5)
+            continue
+        if previous is not None and tables == previous:
+            break
+        previous = tables
+        wallclock.sleep(.5)
+    else:
         raise ValueError(f"{code}: inconsistent independent event table")
     for kind, table in zip(("dividend", "split"), tables):
         for row in table[1:]:

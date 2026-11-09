@@ -167,26 +167,43 @@ def notify(run_dir, payload, settings, *, deliver=None):
     if not settings.get("enabled"):
         return "DISABLED"
     folder = Path(run_dir)
+    folder.mkdir(parents=True,exist_ok=True)
 
     def relay(subject, text):
         message = MIMEText(text, "plain", "utf-8")
-        sender = settings["sender"]
-        receiver = settings["receiver"]
+        mail = dict(settings)
+        if mail.get('env_file'):
+            env = {}
+            for line in Path(mail['env_file']).read_text(encoding='utf-8-sig').splitlines():
+                if '=' not in line or line.lstrip().startswith('#'):
+                    continue
+                key, value = line.split('=', 1)
+                if key.strip().startswith('SMTP_'):
+                    env[key.strip()] = value.strip().strip("\"'")
+            for key, name in [('SMTP_SERVER','host'),('SMTP_PORT','port'),
+                              ('SMTP_SENDER','sender'),('SMTP_RECEIVER','receiver'),
+                              ('SMTP_PASSWORD','password')]:
+                if env.get(key):mail[name]=env[key]
+        sender = mail["sender"]
+        receiver = mail["receiver"]
         message["From"], message["To"] = sender, receiver
         message["Subject"] = Header(subject, "utf-8")
         import ssl
 
         with smtplib.SMTP_SSL(
-            settings["host"],
-            int(settings.get("port", 465)),
+            mail["host"],
+            int(mail.get("port", 465)),
+            local_hostname='localhost',
             context=ssl.create_default_context(),
             timeout=15,
         ) as server:
+            if mail.get('password'):
+                server.login(sender, mail['password'])
             server.sendmail(sender, [receiver], message.as_string())
 
     send = deliver or relay
-    kinds = ["summary"]
-    if payload["status"] in ("ERROR", "STOPPED"):
+    kinds = ["summary"] if settings.get('summary_enabled',True) else []
+    if settings.get('error_enabled',True) and payload["status"] in ("ERROR", "STOPPED"):
         kinds.insert(0, "error")
     for kind in kinds:
         marker = folder / f"mail-{payload['execute_date']}-{kind}.json"
@@ -194,9 +211,12 @@ def notify(run_dir, payload, settings, *, deliver=None):
             with marker.open("x", encoding="utf8") as f:
                 f.write('{"status":"PENDING"}')
         except FileExistsError:
+            if json.loads(marker.read_text(encoding='utf8')).get('status')!='SENT':
+                return 'UNCONFIRMED'
             continue
         try:
-            send(f"V12 {kind} {payload['execute_date']} {payload['status']}", render(payload))
+            prefix=settings.get('subject_prefix','V12')
+            send(f"{prefix} {kind} {payload['execute_date']} {payload['status']}", render(payload))
         except Exception:
             marker.write_text('{"status":"UNCONFIRMED"}', encoding="utf8")
             return "UNCONFIRMED"

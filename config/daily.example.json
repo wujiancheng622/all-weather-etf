@@ -1,0 +1,21 @@
+{
+  "authorization_file": "runtime/daily_sim/authorization.json",
+  "credentials_file": "runtime/sim_setup_20261108/operator_private.json",
+  "market_settings": "runtime/daily_sim/market_settings.json",
+  "notices": "runtime/daily_sim/notices.json",
+  "run_root": "runtime/daily_sim/runs",
+  "plans": "runtime/daily_sim/plans",
+  "close_root": "runtime/daily_sim/closes",
+  "expected_server_package_dir": "OPERATOR_VERIFIED_SIMULATION_QMT_PACKAGE_PATH_REQUIRED",
+  "calendar_valid_through": "2026-12-31",
+  "gate_root": "D:/src/qmt_gate",
+  "windows_python": "D:/src/qmt_gate/.venv/Scripts/python.exe",
+  "announcement_proxy": "http://127.0.0.1:7897",
+  "mail": {
+    "enabled": true,
+    "env_file": "D:/src/policy/.env",
+    "host": "smtp.qq.com",
+    "port": 465,
+    "subject_prefix": "V12模拟"
+  }
+}

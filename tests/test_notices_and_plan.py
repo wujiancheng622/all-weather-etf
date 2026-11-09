@@ -61,6 +61,22 @@ class DiscoveryPlanTests(unittest.TestCase):
     def scan(self):
         return ann.scan(self.file, REF, "2026-11-03", self.src.fetch, NOW)
 
+    def test_event_table_requires_two_consecutive_identical_reads_with_one_bounded_retry(self):
+        original=self.src.fetch
+        changed=EMPTY.replace('暂无分红记录','尚无分红记录')
+        seen=[EMPTY.encode(),changed.encode(),changed.encode()]
+        calls=[]
+        def fetch(url):
+            if 'fundf10.eastmoney.com' in url:
+                calls.append(url);return seen.pop(0)
+            return original(url)
+        ann.fund_index(A,fetch)
+        self.assertEqual(len(calls),3)
+        seen[:]=[EMPTY.encode(),changed.encode(),EMPTY.encode(),changed.encode()];calls.clear()
+        with self.assertRaisesRegex(ValueError,'inconsistent independent event table'):
+            ann.fund_index(A,fetch)
+        self.assertEqual(len(calls),4)
+
     def bars(self, code, first, last):
         assert first == self.dates[0] and last == REF
         result = []
