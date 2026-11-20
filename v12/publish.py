@@ -21,7 +21,7 @@ from .risk import target
 from .sessions import checked_calendar
 
 
-def history_bars(code, start, end):
+def history_bars(code, start, end, *, download=False):
     query = urlencode(
         dict(
             stock_code=code,
@@ -32,6 +32,7 @@ def history_bars(code, start, end):
             dividend_type="none",
             fill_data="false",
             subscribe="false",
+            download="true" if download else "false",
         )
     )
     conn = http.client.HTTPConnection("127.0.0.1", 8002, timeout=30)

@@ -39,7 +39,7 @@ def reconcile(payload, trades):
         amount = sum((Decimal(str(t["traded_amount"])) for t in details), Decimal(0))
         facts = entry.get("facts", {})
         side = "BUY" if request["direction"] == 23 else "SELL"
-        anchor = Decimal(facts.get("raw_open", request["limit_price"]))
+        anchor = Decimal(facts.get("reference_price", facts.get("raw_open", request["limit_price"])))
         avg = amount / qty if qty else None
         deviation = (
             None if avg is None else float((avg / anchor - 1) * 10000 * (1 if side == "BUY" else -1))

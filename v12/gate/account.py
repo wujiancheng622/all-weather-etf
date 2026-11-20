@@ -1,6 +1,6 @@
 """Parse qmt_gate's strategy view. Amounts are yuan; settled shares belong to v12."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 
 from ..config import CODES
@@ -55,6 +55,8 @@ class Account:
     quantities: dict
     sellable: dict
     blocked: set
+    busy: set = field(default_factory=set)
+    costs: dict = field(default_factory=dict)
 
     @property
     def nav(self):
@@ -65,10 +67,11 @@ class Account:
         if (
             view.get("strategy_id") != "v12"
             or view.get("asset_type") != "ETF"
+            or view.get("position_mode") != "shared"
             or view.get("blocked") is not False
             or view.get("broker_account_verified") is not True
         ):
-            raise Stop("Expected an unblocked verified v12 ETF strategy view")
+            raise Stop("Expected an unblocked verified v12 shared ETF strategy view")
         cash, available, reserved, unsettled, receivable, market, economic, sell_fees, buy_fees = (
             money(view.get(key), key)
             for key in (
@@ -91,41 +94,31 @@ class Account:
             raise Stop("Inconsistent strategy cash, reserves or equity")
         quantities = dict.fromkeys(CODES.values(), 0)
         sellable = quantities.copy()
-        blocked = set()
+        blocked, busy, costs = set(), set(), {}
         seen = set()
         for row in view["positions"]:
             code = row["security"]
             if code not in quantities or code in seen or type(row.get("blocked")) is not bool:
                 raise Stop("Unexpected strategy position")
+            if row.get("position_mode") != "shared" or type(row.get("symbol_busy")) is not bool:
+                raise Stop("Expected shared position fields")
             seen.add(code)
             quantities[code] = shares(row["quantity"], code)
             sellable[code] = shares(row["sellable"], code)
             if sellable[code] > quantities[code]:
                 raise Stop("Sellable exceeds owned quantity")
+            total = shares(row.get("account_quantity"), code)
+            broker = shares(row.get("broker_quantity"), code)
+            if total < quantities[code] or (not row["blocked"] and total != broker):
+                raise Stop(f"{code}: shared aggregate reconciliation required")
+            costs[code] = money(row.get("cost_amount"), "shared position cost")
+            if row["symbol_busy"]:
+                busy.add(code)
             if row["blocked"]:
                 blocked.add(code)
         return cls(
-            cash, available, reserved, unsettled, receivable, market, quantities, sellable, blocked
+            cash, available, reserved, unsettled, receivable, market, quantities, sellable, blocked, busy, costs
         )
-
-    def reconcile_positions(self, broker_positions):
-        # Check owned quantities only. A broker holding at an empty strategy slot is external.
-        owned = {c for c, q in self.quantities.items() if q}
-        matched = set()
-        for row in broker_positions:
-            code = row["stock_code"]
-            if code not in owned:
-                continue
-            if code in matched:
-                raise Stop(f"{code}: duplicate broker position")
-            matched.add(code)
-            if code in self.blocked:
-                continue
-            if shares(row["volume"], code) != self.quantities[code]:
-                raise Stop(f"{code}: share reconciliation required")
-            self.sellable[code] = min(self.sellable[code], shares(row["can_use_volume"], code))
-        if owned - matched - self.blocked:
-            raise Stop("Owned holding absent from broker positions")
 
     def buy_budget(self, cash_weight, marked_nav):
         return max(D(0), self.available - cash_weight * marked_nav)

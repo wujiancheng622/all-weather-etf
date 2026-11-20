@@ -49,9 +49,11 @@ class Settings:
     sell_limit_bps: int
     qdii_poll_seconds: int
     quote_max_age_seconds: int
-    sell_wait_seconds: int
-    buy_wait_seconds: int
+    sell_wait_seconds: int | None
+    buy_wait_seconds: int | None
     sell_attempts: int
+    buy_price_reference: str = "open"
+    sell_price_reference: str = "open"
 
     @classmethod
     def load(cls, raw):
@@ -61,17 +63,23 @@ class Settings:
         for key in ("start", "deadline"):
             values[key] = time.fromisoformat(values[key])
         cfg = cls(**values)
-        if not time(9, 30, 5) <= cfg.start < cfg.deadline <= time(14, 30):
+        if not time(9, 30, 5) <= cfg.start < cfg.deadline <= time(14, 55):
             raise ValueError("Invalid execution window")
         for key in (
             "qdii_poll_seconds",
             "quote_max_age_seconds",
-            "sell_wait_seconds",
-            "buy_wait_seconds",
             "sell_attempts",
         ):
             if type(values[key]) is not int or values[key] <= 0:
                 raise ValueError(key)
+        for key in ("sell_wait_seconds", "buy_wait_seconds"):
+            value = getattr(cfg, key)
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(key)
+        if cfg.buy_price_reference not in ("open", "ask"):
+            raise ValueError("buy_price_reference")
+        if cfg.sell_price_reference not in ("open", "bid"):
+            raise ValueError("sell_price_reference")
         if cfg.quote_max_age_seconds > 60 or cfg.qdii_poll_seconds < 60:
             raise ValueError("Invalid quote timing")
         if (cfg.buy_limit_bps, cfg.sell_limit_bps) != (30, 100):
@@ -153,7 +161,9 @@ def quote(gate, code, side, settings, now, *, counterparty_buy=False):
         raise Wait("BOOK_OUTSIDE_BAND")
     if (side == "BUY" and ask >= upper) or (side == "SELL" and bid <= lower):
         raise Wait("EXECUTION_AT_PRICE_LIMIT")
-    use_counterparty = code in QDII or (counterparty_buy and side == 'BUY')
+    use_counterparty = code in QDII or (
+        side == 'BUY' and (counterparty_buy or settings.buy_price_reference == 'ask')
+    ) or (side == 'SELL' and settings.sell_price_reference == 'bid')
     anchor = (ask if side == "BUY" else bid) if use_counterparty else tick_price(tick.get("open"), step)
     bps = settings.buy_limit_bps if side == "BUY" else -settings.sell_limit_bps
     rounding = ROUND_FLOOR if side == "BUY" else ROUND_CEILING
@@ -166,7 +176,9 @@ def quote(gate, code, side, settings, now, *, counterparty_buy=False):
         code=code,
         source_at=qt.isoformat(),
         raw_open=str(anchor),
-        anchor_kind="counterparty_one_time_opening" if counterparty_buy else "counterparty" if code in QDII else "open",
+        reference_price=str(anchor),
+        market_open=tick.get("open"),
+        anchor_kind="counterparty_one_time_opening" if counterparty_buy else "counterparty" if use_counterparty else "open",
         ask=str(ask),
         bid=str(bid),
         limit=str(limit),
@@ -209,7 +221,6 @@ class Planner:
         if self.gate.write and view.get("trading_enabled") is not True:
             raise Stop("Strategy ledger trading is disabled")
         acct = Account.parse(view)
-        acct.reconcile_positions(self.gate.positions())
         return acct
 
     def marks(self, acct):
@@ -312,6 +323,8 @@ class Planner:
     def make_request(self, leg, attempt, filled=0, remaining=None):
         c, side = leg.code, leg.side
         acct = self.account()
+        if c in acct.busy:
+            raise Wait("SHARED_SYMBOL_BUSY")
         if c in acct.blocked:
             raise Skip("POSITION_BLOCKED")
         expected = self.shares[c] + filled * (1 if side == "BUY" else -1)
@@ -332,7 +345,7 @@ class Planner:
             if need != acct.quantities[c]:
                 need = need // 100 * 100
             if not need:
-                raise Skip("NO_SELLABLE_SHARES")
+                raise Wait("SHARED_SELLABLE_INSUFFICIENT")
         else:
             # Current gateway valuation is the fallback for stale/suspended holdings.
             # Mark owned positions locally when a fresh trade price is available.
@@ -492,6 +505,19 @@ def execute(
             if request is not None and scope is not None:
                 scope.check_submit(request, state, planner)
 
+        def wait_for_snapshot(read_snapshot):
+            while True:
+                try:
+                    return read_snapshot()
+                except (ReconciliationPending, Wait):
+                    remaining = (cutoff - now()).total_seconds()
+                    if remaining <= 0:
+                        return None
+                    sleep(min(cfg.qdii_poll_seconds, remaining))
+                    submission_check()
+                    if now() >= cutoff:
+                        return None
+
         try:
             existing = path.exists()
             if existing:
@@ -523,7 +549,10 @@ def execute(
                 ).drain(cutoff)
                 payload["status"] = "RECOVERED_REVIEW_REQUIRED"
             else:
-                opening = planner.preflight()
+                opening = wait_for_snapshot(planner.preflight)
+                if opening is None:
+                    payload.update(status="INCOMPLETE", message="ACCOUNT_RECONCILIATION_PENDING")
+                    return payload
                 legs = planner.legs()
                 if trial is not None:
                     try:
@@ -575,6 +604,7 @@ def execute(
                         cancel_check=planner.cancel_check,
                         submit_check=submission_check,
                         single_attempt=trial is not None,
+                        shared_positions=True,
                     ).run(legs)
                     submission_check()
                     payload["legs"] = {
@@ -607,7 +637,15 @@ def execute(
                             "TRIAL_COMPLETE" if results and all(r.status == "FILLED" for r in results.values())
                             else "TRIAL_INCOMPLETE"
                         )
-            end = planner.account()
+            end = wait_for_snapshot(planner.account)
+            if end is None:
+                reason = "ACCOUNT_RECONCILIATION_PENDING"
+                payload.update(status="STOPPED", message=reason,
+                               reconciliation={"status": "UNVERIFIED", "reason": reason})
+                if state is not None:
+                    payload["requests"] = state.data["requests"]
+                    report.reconcile(payload, gate.trades())
+                return payload
             payload["strategy_cash"] = str(end.cash)
             marked, sources = planner.marks(end)
             nav = end.cash + end.receivable + sum(marked.values())

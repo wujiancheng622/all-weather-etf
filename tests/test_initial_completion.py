@@ -11,7 +11,7 @@ class CompletionTests(unittest.TestCase):
         domestic.DomesticOpeningTests.setUp(self)
         allowed=self.scope.allowed_codes-{'512890.SH','159981.SZ','159985.SZ'}
         execute(self.path,self.root/'out',lambda:self.sim.client(),mode='send',scope=self.scope,
-                only_codes=sorted(allowed),now=self.clock.now,sleep=self.clock.sleep,notices=self.sim.notices)
+                only_codes=sorted(allowed),now=self.clock.now,sleep=self.clock.sleep,notices=self.sim.notices,config=self.config)
         self.prior_scope=self.scope
         self.scope=OpeningCompletionAuthorization('finish',prior.DAY,self.trial,prior_qdii_id='qdii',prior_domestic_id='domestic')
         self.sim.submitted.clear()
@@ -40,7 +40,7 @@ class CompletionTests(unittest.TestCase):
     def test_prior_filled_asset_is_satisfied_without_duplicate_order(self):
         execute(self.path,self.root/'out',lambda:self.sim.client(),mode='send',scope=self.prior_scope,
                 resume_unsubmitted=True,only_codes=['159985.SZ'],now=self.clock.now,
-                sleep=self.clock.sleep,notices=self.sim.notices)
+                sleep=self.clock.sleep,notices=self.sim.notices,config=self.config)
         self.sim.submitted.clear()
         r=self.go()
         self.assertEqual(r['status'],'COMPLETE')

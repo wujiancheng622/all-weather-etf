@@ -35,7 +35,7 @@ class DomesticOpeningTests(unittest.TestCase):
         deferred='512890.SH'
         r=execute(self.path,self.root/'out',lambda:self.sim.client(),mode='send',scope=self.scope,
                   only_codes=sorted(self.scope.allowed_codes-{deferred}),now=self.clock.now,
-                  sleep=self.clock.sleep,notices=self.sim.notices)
+                  sleep=self.clock.sleep,notices=self.sim.notices,config=self.config)
         self.assertEqual(r['status'],'INCOMPLETE')
         self.assertEqual(r['not_submitted_in_scope'],[deferred])
         self.assertEqual(len(self.sim.submitted),7)
@@ -58,7 +58,7 @@ class DomesticOpeningTests(unittest.TestCase):
             with self.assertRaises(Stop):check(dict(request,**change))
         with self.assertRaises(ValueError):
             execute(self.path,self.root/'out',lambda:self.sim.client(),mode='send',scope=self.scope,
-                    only_codes=[prior.U],now=self.clock.now,notices=self.sim.notices)
+                    only_codes=[prior.U],now=self.clock.now,notices=self.sim.notices,config=self.config)
         self.assertFalse(self.sim.submitted)
 
     def test_unaccounted_cash_or_holdings_are_not_adopted(self):

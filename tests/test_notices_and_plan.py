@@ -263,7 +263,9 @@ class DiscoveryPlanTests(unittest.TestCase):
             accounting_cash="130000",
             market_value="10000",
             economic_equity="140000",
-            positions=[dict(security=A, quantity=2000, sellable=2000, blocked=False)],
+            positions=[dict(security=A, quantity=2000, sellable=2000, blocked=False,
+                            position_mode="shared", symbol_busy=False, cost_amount="10000",
+                            account_quantity=2000, broker_quantity=2000)],
         )
         plan = build_plan(self.inputs, state, view, NOW)
         self.assertEqual(plan["sides"][A], "HOLD")

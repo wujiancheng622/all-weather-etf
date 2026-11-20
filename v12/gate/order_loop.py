@@ -52,7 +52,7 @@ class Leg:
     code: str
     side: str  # BUY / SELL
     quantity: int  # 本阶段需要成交的总量
-    wait_seconds: float
+    wait_seconds: float | None
     max_attempts: int
     deadline: datetime
     deferrable: bool = False
@@ -175,6 +175,7 @@ class OrderLoop:
         cancel_check=None,
         submit_check=None,
         single_attempt=False,
+        shared_positions=False,
     ):
         self.client, self.state, self.make_request = client, state, make_request
         self.now, self.sleep = now, sleep
@@ -184,6 +185,7 @@ class OrderLoop:
         self.cancel_check = cancel_check
         self.submit_check = submit_check
         self.single_attempt = single_attempt
+        self.shared_positions = shared_positions
         self._last_cancel = None
 
     def submit(self, entry, deadline):
@@ -283,9 +285,17 @@ class OrderLoop:
             if age >= self.policy.unknown_limit or now >= deadline:
                 raise Stop(f"{rid}: broker identity unknown")
         elif intent.get("state") in ("DONE", "SELL_SETTLEMENT_PENDING"):
-            if age >= wait + self.policy.unknown_limit:
+            if wait is None:
+                since = entry.get("settlement_pending_since")
+                if since is None:
+                    since = now.isoformat()
+                    self.state.note(rid, settlement_pending_since=since)
+                timed_out = (now - datetime.fromisoformat(since)).total_seconds() >= self.policy.unknown_limit
+            else:
+                timed_out = age >= wait + self.policy.unknown_limit
+            if timed_out:
                 raise Stop(f"{rid}: waiting for settlement or fee confirmation")
-        elif age >= wait or now >= deadline:
+        elif (wait is not None and age >= wait) or now >= deadline:
             if not session_open(now):
                 if now >= deadline:
                     raise Stop(f"{rid}: cancellation outside session, unresolved")
@@ -313,7 +323,7 @@ class OrderLoop:
     def run(self, legs):
         results = {leg.key: LegResult(leg) for leg in legs}
         retry_at, working, repriced, settled = {}, {}, set(), {}
-        domestic_sells = [r for r in results.values() if r.leg.side == "SELL" and not r.leg.deferrable]
+        sells = [r for r in results.values() if r.leg.side == "SELL"]
         while any(r.status == "PENDING" for r in results.values()):
             if self.submit_check is not None:
                 self.submit_check(None)  # also invalidate a plan while waiting/working
@@ -342,6 +352,18 @@ class OrderLoop:
                         continue
                     if answer["filled"] == entry["request"]["volume"]:
                         r.reason = entry["facts"]["size_reason"]
+                        if (leg.side == "BUY" and r.reason == "CASH_BUDGET"
+                                and not self.single_attempt
+                                and any(s.status == "PENDING" for s in sells)
+                                and self.now() < leg.deadline):
+                            retry_at[leg.key] = self.now() + timedelta(seconds=self.retry_seconds)
+                            continue
+                        if (self.shared_positions and leg.side == "SELL" and r.reason == "SELLABLE_CAP"
+                                and not self.single_attempt
+                                and (leg.deferrable or settled[leg.key] < leg.max_attempts)
+                                and self.now() < leg.deadline):
+                            retry_at[leg.key] = self.now() + timedelta(seconds=self.retry_seconds)
+                            continue
                         r.status = "SATISFIED" if r.reason == "TARGET_AT_LIMIT" else "INCOMPLETE"
                         continue
                     if self.single_attempt or (not leg.deferrable and settled[leg.key] >= leg.max_attempts):
@@ -352,13 +374,6 @@ class OrderLoop:
                     )
                 if self.now() >= leg.deadline:
                     r.status, r.reason = "INCOMPLETE", r.reason or "DEADLINE"
-                    continue
-                if leg.side == "BUY" and any(s.status == "PENDING" for s in domestic_sells):
-                    continue
-                if leg.side == "BUY" and any(
-                    s.status not in ("FILLED", "SATISFIED") for s in domestic_sells
-                ):
-                    r.status, r.reason = "SKIPPED", "DOMESTIC_SELL_INCOMPLETE"
                     continue
                 if not session_open(self.now()) or (
                     leg.key in retry_at and self.now() < retry_at[leg.key]
@@ -374,6 +389,10 @@ class OrderLoop:
                     continue
                 except Skip as exc:
                     r.reason = str(exc)
+                    if (leg.side == "BUY" and r.reason == "CASH_FLOOR_OR_MINIMUM_LOT"
+                            and any(s.status == "PENDING" for s in sells)):
+                        retry_at[leg.key] = self.now() + timedelta(seconds=self.retry_seconds)
+                        continue
                     r.status = "SATISFIED" if r.reason == "TARGET_REACHED" else "INCOMPLETE"
                     continue
                 if self.now() >= leg.deadline or not session_open(self.now()):

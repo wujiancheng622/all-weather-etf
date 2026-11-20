@@ -26,7 +26,7 @@ class DailyOperationTests(unittest.TestCase):
     def test_today_and_deadline_do_not_create_gateway(self):
         with patch.object(daily,'client',side_effect=AssertionError('gateway should not be created')):
             first=daily.run_execution(self.cfg,datetime(2026,11,9,9,5,tzinfo=CN))
-            late=daily.run_execution(self.cfg,datetime(2026,11,10,14,30,tzinfo=CN))
+            late=daily.run_execution(self.cfg,datetime(2026,11,10,14,55,tzinfo=CN))
         self.assertEqual(first['status'],'BEFORE_FIRST_AUTHORIZED_SESSION')
         self.assertEqual(late['status'],'DEADLINE')
 
@@ -71,6 +71,20 @@ class DailyOperationTests(unittest.TestCase):
         with patch.object(daily,'capture_close',side_effect=AssertionError('no early capture')):
             self.assertEqual(daily.nightly(self.cfg,datetime(2026,11,9,16,59,tzinfo=CN))['status'],'WAIT_UNTIL_1700')
             self.assertEqual(daily.close_day(self.cfg,datetime(2026,11,9,14,59,tzinfo=CN))['status'],'WAIT_FOR_CLOSE')
+
+    def test_closing_uses_saved_settings_after_default_changes(self):
+        clock=Clock();sim=Sim(clock,{"510300.SH":-2000})
+        self.cfg['plans'].mkdir();path=self.cfg['plans']/'2026-11-05.json';publish(path,sim.plan())
+        raw=json.loads(daily.DEFAULT_CONFIG.read_text());raw['buy_wait_seconds']=300
+        execute(path,self.cfg['run_root']/'execution',lambda:sim.client(),mode='send',notices=sim.notices,
+                now=clock.now,sleep=clock.sleep,config=raw)
+        snapshot=self.cfg['run_root']/'execution'/'2026-11-05'/'execution_config.json'
+        snapshot.write_text(json.dumps(raw))
+        clock.time=clock.time.replace(hour=15,minute=5)
+        with patch.object(daily,'client',return_value=sim.client()):
+            result=daily.settle_existing_orders(self.cfg,'2026-11-05',clock.now())
+        self.assertEqual(result['status'],'ORIGINAL_ORDERS_RECONCILED')
+        self.assertEqual(result['new_orders'],0)
 
     def test_revoked_or_changed_authorization_stops_before_gateway(self):
         self.auth['allow_daily_execution']=False;self.cfg['authorization_file'].write_text(json.dumps(self.auth))

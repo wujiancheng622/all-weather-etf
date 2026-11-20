@@ -134,18 +134,18 @@ class FixTests(unittest.TestCase):
         original = sim.open
         def no_sellable(req, timeout):
             response = original(req, timeout)
-            if req.full_url.endswith('/positions'):
+            if req.full_url.endswith('/strategy-accounts/v12'):
                 data = json.loads(response.read())
                 for row in data['positions']:
-                    if row['stock_code'] == A:
-                        row['can_use_volume'] = 0
+                    if row['security'] == A:
+                        row['sellable'] = 0
                 from test_gateway_sim import Response
                 return Response(data)
             return response
         sim.open = no_sellable
         result = self.go(sim, auth=TrialAuthorization('sell-02', A, 'SELL'))
         self.assertFalse(sim.submitted)
-        self.assertEqual(result['legs'][A+'S']['reason'], 'NO_SELLABLE_SHARES')
+        self.assertEqual(result['legs'][A+'S']['reason'], 'SHARED_SELLABLE_INSUFFICIENT')
 
     def test_f1_partial_cancel_no_topup_after_restart_or_directory_change(self):
         sim = Sim(self.clock, {A: -1000})

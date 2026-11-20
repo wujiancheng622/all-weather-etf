@@ -11,7 +11,17 @@ import urllib.request
 # 网关 409 拒单原因（原文子串）→ 执行器动作。未列出的一律 STOP：看不懂就停，不猜。
 SKIP, REPRICE, OWN_OR_STOP, STOP = "SKIP", "REPRICE", "OWN_OR_STOP", "STOP"
 RETRY_LATER, RETRY_NOW_NEW_ID, SKIP_OWNED = "RETRY_LATER", "RETRY_NOW_NEW_ID", "SKIP_OWNED"
+_SHARED_RETRY_REASONS = ("SHARED_SYMBOL_BUSY", "SHARED_SELLABLE_INSUFFICIENT")
+_PENDING_ACCOUNT_REASONS = (
+    "pending snapshot quantity requires execution reconciliation before valuation",
+    "local account changed during broker position observation; retry query",
+    "broker reports no positions while the ledger holds shares; retry query",
+)
 _REFUSALS = (
+    *((reason, RETRY_LATER) for reason in _SHARED_RETRY_REASONS),
+    ("POSITION_MODE_CONFLICT", STOP),
+    ("SHARED_SECURITY_NOT_REGISTERED", STOP),
+    ("broker/strategy owned shares differ; manual reconciliation needed", STOP),
     ("strategy or global broker cash insufficient", SKIP),
     ("broker position/sellable evidence is not ready for sell", SKIP),
     ("broker instrument is suspended from trading", RETRY_LATER),
@@ -59,6 +69,17 @@ def _reason(payload):
     return str(payload)
 
 
+def _require_shared_rejection_proof(reason, evidence, request_id):
+    if not any(code in reason for code in _SHARED_RETRY_REASONS):
+        return
+    if (not isinstance(evidence, dict)
+            or evidence.get("submission_outcome") != "NOT_SUBMITTED"
+            or evidence.get("request_id") != request_id
+            or not isinstance(evidence.get("intent_id"), str)
+            or not evidence["intent_id"]):
+        raise Transport("Shared order rejection lacks proof for the original request")
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -104,10 +125,11 @@ class GateClient:
         if not 200 <= status < 300:
             reason = _reason(payload)
             if (method == "GET" and path == f"/strategy-accounts/{self.strategy_id}"
-                    and status == 409 and any(message in reason for message in (
-                        "pending snapshot quantity requires execution reconciliation before valuation",
-                        "broker/strategy owned shares differ; manual reconciliation needed"))):
+                    and status == 409 and reason in _PENDING_ACCOUNT_REASONS):
                 raise ReconciliationPending("ACCOUNT_RECONCILIATION_PENDING")
+            if method == "POST" and path == f"/strategy-accounts/{self.strategy_id}/orders" and status == 409:
+                evidence = payload.get("detail") if isinstance(payload, dict) else None
+                _require_shared_rejection_proof(reason, evidence, body["request_id"])
             raise Refused(status, reason, classify(status, reason))
         return payload
 
@@ -156,6 +178,7 @@ class GateClient:
         payload = self._call("POST", f"/strategy-accounts/{self.strategy_id}/orders", request)
         if isinstance(payload, dict) and payload.get("status") == "REJECTED":
             reason = str(payload.get("reason") or "")
+            _require_shared_rejection_proof(reason, payload, request["request_id"])
             raise Refused(409, reason, classify(409, reason))
         return payload
 

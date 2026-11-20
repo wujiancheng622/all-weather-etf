@@ -52,7 +52,8 @@ class OpeningTests(unittest.TestCase):
     def test_ordinary_path_still_rejects_weekend_close(self):
         with self.assertRaises(ValueError):build_plan(self.inputs,self.notices,self.view,NOW)
     def test_existing_holding_cannot_be_opening(self):
-        view=deepcopy(self.view);view['positions']=[dict(security=CODES['gold'],quantity=100,sellable=100,blocked=False)]
+        view=deepcopy(self.view);view['positions']=[dict(security=CODES['gold'],quantity=100,sellable=100,blocked=False,
+            position_mode="shared",symbol_busy=False,cost_amount="500",account_quantity=100,broker_quantity=100)]
         view.update(accounting_cash='499496',available_cash='499496',market_value='504',economic_equity='500000')
         # Use the exact reference close so this reaches opening rejection, rather than only a marking mismatch.
         price=json.loads((self.inputs/'session.json').read_text())['prices'][CODES['gold']]

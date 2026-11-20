@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 
 from test_gateway_sim import Sim, Clock, NAV, DAY, U, SP
 from v12.config import BASE, CODES, digest
-from v12.execute import execute
+from v12.execute import execute, DEFAULT_CONFIG
 from v12.gate.continuation import QdiiOpeningAuthorization
 from v12.gate.order_loop import Stop
 from v12.gate.trial import TrialAuthorization
@@ -28,6 +28,12 @@ class ContinuationTests(unittest.TestCase):
         for module in ('v12.gate.trial', 'v12.gate.continuation'):
             p = patch(module + '.AUTH_ROOT', self.root / 'auth'); p.start(); self.addCleanup(p.stop)
         self.clock = Clock(14, 26)
+        # Freeze the original first-opening execution policy for these journals.
+        self.config=json.loads(DEFAULT_CONFIG.read_text())
+        self.config['buy_wait_seconds']=300
+        self.config['sell_wait_seconds']=300
+        self.config['buy_price_reference']='open'
+        self.config['sell_price_reference']='open'
         self.sim = Sim(self.clock, {})
         self.sim.q = dict.fromkeys(CODES.values(), 0)
         self.sim.cash = NAV
@@ -47,7 +53,7 @@ class ContinuationTests(unittest.TestCase):
     def go(self, mode='send', trial=None, root=None, resume=False):
         return execute(self.path, root or self.root/'out', lambda: self.sim.client(mode!='dry-run'),
                        mode=mode, now=self.clock.now, sleep=self.clock.sleep, notices=self.sim.notices,
-                       trial=trial, scope=None if trial else self.scope,resume_unsubmitted=resume)
+                       trial=trial, scope=None if trial else self.scope,resume_unsubmitted=resume,config=self.config)
 
     def test_live_fill_before_ledger_view_waits_for_known_order_refresh(self):
         original=self.sim.open; pending=[False]; refused=[0]
@@ -123,10 +129,8 @@ class ContinuationTests(unittest.TestCase):
 
     def test_restart_empty_waiting_journal_can_continue_same_scope(self):
         from v12.gate.order_loop import StateFile
-        from v12.execute import DEFAULT_CONFIG
-        from v12.announcements import read
         identity=dict(day=DAY,strategy='v12',plan_id=self.plan['plan_id'],
-                      config=digest(read(DEFAULT_CONFIG)),qdii_opening=self.scope.identity)
+                      config=digest(self.config),qdii_opening=self.scope.identity)
         StateFile(self.scope.folder/'execution_state.json',identity)
         r=self.go()
         self.assertEqual(r['status'],'COMPLETE')

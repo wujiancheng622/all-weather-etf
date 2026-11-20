@@ -9,11 +9,12 @@ from pathlib import Path
 from decimal import Decimal as D
 import argparse,json,os,shutil,subprocess,traceback
 import time as wallclock
+from dataclasses import replace
 from .announcements import read,save,scan
 from .config import CODES,BASE,digest
 from .events import CN
 from .gate.account import Account
-from .gate.client import GateClient,Refused,Transport
+from .gate.client import GateClient,Refused,Transport,is_terminal
 from .gate.order_loop import Stop,exclusive_run,StateFile,OrderLoop
 from .execute import execute,check_health,NoticeBlocked,Planner,Settings,DEFAULT_CONFIG
 from . import report
@@ -132,7 +133,7 @@ def run_execution(cfg,now):
     if day<approval['first_execution_date']:return {'status':'BEFORE_FIRST_AUTHORIZED_SESSION','orders_sent':0}
     dates=calendar(cfg,day)
     if day not in dates:return {'status':'NON_TRADING_DAY'}
-    if now.time()>=time(14,30):return {'status':'DEADLINE','orders_sent':0}
+    if now.time()>=Settings.load(read(DEFAULT_CONFIG)).deadline:return {'status':'DEADLINE','orders_sent':0}
     folder=cfg['run_root']/day;folder.mkdir(parents=True,exist_ok=True)
     marker=folder/'execution_started.json'
     if marker.exists():return {'status':'ALREADY_STARTED_USE_ORIGINAL_JOURNAL','date':day}
@@ -145,15 +146,118 @@ def run_execution(cfg,now):
     # block execution rather than silently recalculating today's fixed target.
     state=scan(cfg['notices'],loaded['decision_date'],'2026-11-04')
     if state['pending']:raise NoticeBlocked('Morning announcement review pending; no daily orders sent')
+    execution_config=cfg['run_root']/'execution'/day/'execution_config.json'
+    raw=read(execution_config) if execution_config.exists() else read(DEFAULT_CONFIG)
+    Settings.load(raw)
+    save(execution_config,raw)
     with marker.open('x',encoding='utf8') as f:
         json.dump({'date':day,'plan_id':loaded['plan_id'],'at':now.isoformat(),'source':'explicit daily simulation authorization'},f)
     print('DAILY_EXECUTOR_STARTED: simulation v12 '+day,flush=True)
-    result=execute(plan,cfg['run_root']/'execution',lambda:g,mode='send',notices=cfg['notices'],
+    result=execute(plan,cfg['run_root']/'execution',lambda:g,mode='send',notices=cfg['notices'],config=raw,
                    admission_check=lambda:authorize(cfg,day,execution=True))
     save(folder/'execution_result.json',result)
     if result['status']=='STOPPED':
         mail(cfg,folder/'alert_execute',day,'STOPPED','执行安全停止。请检查原委托身份、预留及本地报告。',summary=False)
     return {'status':result['status'],'execute_date':day,'report':str(folder/'execution_result.json')}
+
+def continue_buys(cfg,now,codes,after_intent=None):
+    """Explicit operator continuation of confirmed terminal buys in the same journal."""
+    day=now.date().isoformat()
+    authorize(cfg,day,execution=True)
+    if not codes or len(set(codes))!=len(codes):raise Stop('Explicit unique buy codes required')
+    if day not in calendar(cfg,day):return {'status':'NON_TRADING_DAY'}
+    settings=Settings.load(read(DEFAULT_CONFIG))
+    if now.time()>=settings.deadline:return {'status':'DEADLINE','orders_sent':0}
+    folder=cfg['run_root']/day
+    state_folder=cfg['run_root']/'execution'/day
+    plan=load_plan(cfg['plans']/(day+'.json'),day)
+    if plan is None:raise Stop('Original daily plan required')
+    approval=folder/('buy_continuation.json' if after_intent is None
+                     else 'buy_continuation-after-'+digest(after_intent)[:24]+'.json')
+    with exclusive_run(state_folder):
+        if approval.exists():raise Stop('Continuation already recorded; inspect original journal')
+        payload=read(folder/'execution_result.json')
+        if payload.get('status')!='INCOMPLETE' or payload.get('plan_id')!=plan['plan_id']:
+            raise Stop('Continuation requires the original incomplete daily result')
+        for code in codes:
+            leg=payload['legs'].get(code+'B',{})
+            if plan['sides'].get(code)!='BUY' or leg.get('status')!='INCOMPLETE':
+                raise Stop('Continuation code is not an incomplete planned buy')
+        raw=read(state_folder/'execution_config.json')
+        state=StateFile(state_folder/'execution_state.json',dict(
+            day=day,strategy='v12',plan_id=plan['plan_id'],config=digest(raw)))
+        if after_intent is not None:
+            if len(codes)!=1 or not isinstance(after_intent,str):
+                raise Stop('Explicit repricing must identify one original buy intent')
+            attempts=state.data['legs'].get(codes[0]+'B',[])
+            if not attempts or state.data['requests'][attempts[-1]].get('intent_id')!=after_intent:
+                raise Stop('Repricing identity differs from the last original buy')
+        g=client(cfg,write=True)
+        qmt_day=day.replace('-','')
+        if qmt_day not in g._call('GET',f'/trading_calendar?market=SH&start_time={qmt_day}&end_time={qmt_day}',scoped=False).get('calendar',[]):
+            raise Stop('QMT does not confirm today as a trading session')
+        current=scan(cfg['notices'],plan['decision_date'],'2026-11-04')
+        if current['pending']:raise NoticeBlocked('Announcement review pending')
+        from .execute import check_notices
+        def admission(request=None):
+            authorize(cfg,day,execution=True)
+            check_notices(cfg['notices'],plan,current_time)
+        admission()
+        checker=OrderLoop(g,state,None,now=current_time,sleep=wallclock.sleep)
+        for entry in state.data['requests'].values():
+            if entry['refused']:continue
+            if not entry.get('intent_id') or not is_terminal(checker.refresh(entry) or {}):
+                raise Stop('Original order is unresolved; continuation refused')
+        if g.intents():raise Stop('Strategy still has unsettled intents; continuation refused')
+        planner=Planner(g,plan,replace(Settings.load(raw),
+                        deadline=settings.deadline,buy_wait_seconds=None,
+                        buy_price_reference=settings.buy_price_reference),current_time)
+        account=planner.account()
+        payload['requests']=state.data['requests']
+        report.reconcile(payload,g.trades())
+        report.closing_check(state.data['opening'],account,payload['rows'])
+        planner.shares=account.quantities.copy()
+        legs=[leg for leg in planner.legs() if leg.side=='BUY' and leg.code in codes]
+        save(folder/('execution_before_'+approval.stem+'.json'),payload)
+        save(approval,dict(date=day,plan_id=plan['plan_id'],codes=codes,
+                          authorized_at=now.isoformat(),deadline=settings.deadline.isoformat(),
+                          after_intent=after_intent,buy_price_reference=settings.buy_price_reference,
+                          source='User explicitly requested same-day buy continuation and extended waiting'))
+        payload['status']='RUNNING'
+        save(folder/'execution_result.json',payload)
+        print('DAILY_BUY_CONTINUATION_STARTED: simulation v12 '+day,flush=True)
+        try:
+            results=OrderLoop(g,state,planner.make_request,now=current_time,sleep=wallclock.sleep,
+                retry_seconds=settings.qdii_poll_seconds,quote_age=settings.quote_max_age_seconds,
+                cancel_check=planner.cancel_check,submit_check=admission,shared_positions=True).run(legs)
+            for key,r in results.items():
+                payload['legs'][key]=dict(code=r.leg.code,side='BUY',reference_quantity=r.leg.quantity,
+                    requested=r.requested,filled=r.filled,status=r.status,reason=r.reason,intents=r.intents)
+            payload['requests']=state.data['requests']
+            report.reconcile(payload,g.trades())
+            end=planner.account()
+            payload['reconciliation']=report.closing_check(state.data['opening'],end,payload['rows'])
+            payload['strategy_cash']=str(end.cash)
+            marks,sources=planner.marks(end)
+            payload['marked_equity']=str(end.cash+end.receivable+sum(marks.values()))
+            payload['position_deviation']={c:dict(shares=end.quantities[c],actual_yuan=str(v),
+                target_yuan=str(planner.goals[c]),actual_minus_target_yuan=str(v-planner.goals[c]),
+                valuation=sources[c]) for c,v in marks.items()}
+            payload['cash_floor_shortfall']=str(max(D(0),D(str(plan['cash_weight']))*max(end.nav,D(payload['marked_equity']))-end.available))
+            payload['deviation_shares']={c:str(planner.goals[c]/planner.reference[c]-q) for c,q in end.quantities.items()}
+            payload['status']='COMPLETE' if all(x['status'] in ('FILLED','SATISFIED') for x in payload['legs'].values()) else 'INCOMPLETE'
+            if any(x['status']=='UNRESOLVED' for x in payload['legs'].values()):payload['status']='STOPPED'
+        except Exception:
+            payload['status']='STOPPED'
+            payload['requests']=state.data['requests']
+            save(folder/'execution_result.json',payload)
+            raise
+        save(folder/'execution_result.json',payload)
+        save(folder/'execute_status.json',dict(status=payload['status'],execute_date=day))
+        if payload['status']=='STOPPED':
+            mail(cfg,folder/'alert_continue-buy',day,'STOPPED','补仓委托状态未确认，请检查原委托与预留。',summary=False)
+        return {'status':payload['status'],'execute_date':day,'report':str(folder/'execution_result.json')}
+
 
 def close_day(cfg,now):
     day=now.date().isoformat();dates=calendar(cfg,day)
@@ -187,7 +291,8 @@ def settle_existing_orders(cfg,day,now,*,clock=None,sleep=None):
     if not path.exists():return None
     plan=load_plan(cfg['plans']/(day+'.json'),day)
     if plan is None:raise Stop('Original plan missing for closing reconciliation')
-    raw=read(DEFAULT_CONFIG)
+    execution_config=path.parent/'execution_config.json'
+    raw=read(execution_config) if execution_config.exists() else read(DEFAULT_CONFIG)
     identity=dict(day=day,strategy='v12',plan_id=plan['plan_id'],config=digest(raw))
     state=StateFile(path,identity);g=client(cfg,write=True)
     def deny_submit(request):raise Stop('Closing reconciliation cannot submit a new order')
@@ -246,7 +351,7 @@ def execution_status(cfg,day):
         if str(exc)=='Another executor owns this run':return {'status':'RUNNING','date':day}
         raise
 
-def dispatch(settings_path,phase,*,now=None):
+def dispatch(settings_path,phase,*,now=None,codes=None,after_intent=None):
     cfg=configuration(settings_path);cfg['_settings_path']=str(native_path(settings_path))
     now=now or datetime.now(CN);day=now.date().isoformat()
     if phase=='status':return execution_status(cfg,day)
@@ -260,6 +365,7 @@ def dispatch(settings_path,phase,*,now=None):
             elif phase=='close':result=close_day(cfg,now)
             elif phase=='discover':result=discover(cfg,now)
             elif phase=='review-alert':result=review_alert(cfg,now)
+            elif phase=='continue-buy':result=continue_buys(cfg,now,codes,after_intent)
             else:raise ValueError('Explicit phase required')
             save(cfg['run_root']/day/(phase+'_status.json'),result)
             return result
@@ -287,9 +393,10 @@ def dispatch(settings_path,phase,*,now=None):
         raise
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('phase',choices=['nightly','execute','close','discover','review-alert','status'])
-    p.add_argument('--settings',default='runtime/daily_sim/settings.json');a=p.parse_args()
-    try:print(json.dumps(dispatch(a.settings,a.phase),ensure_ascii=False))
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('phase',choices=['nightly','execute','close','discover','review-alert','status','continue-buy'])
+    p.add_argument('--settings',default='runtime/daily_sim/settings.json');p.add_argument('--codes',nargs='+')
+    p.add_argument('--after-intent');a=p.parse_args()
+    try:print(json.dumps(dispatch(a.settings,a.phase,codes=a.codes,after_intent=a.after_intent),ensure_ascii=False))
     except Exception:print('DAILY_OPERATION_STOPPED: inspect private phase report; no exception details or secrets printed');raise SystemExit(1)
 
 if __name__=='__main__':main()

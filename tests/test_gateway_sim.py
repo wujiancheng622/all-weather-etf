@@ -115,15 +115,18 @@ class Sim:
             D(self.reported_reserve),
         )
         market = sum(self.q.values()) * 5
+        unsettled = sum((D(x['filled']) * 5 for x in self.intents.values()
+                         if x['side'] == 'SELL' and not x['fees_confirmed']), D(0))
         return dict(
             strategy_id="v12",
             asset_type="ETF",
+            position_mode="shared",
             accounting_cash=str(self.cash),
-            available_cash=str(max(0, self.cash - reserve)),
+            available_cash=str(max(0, self.cash - reserve - unsettled)),
             reserved_cash=str(reserve),
             reserved_sale_fees="0",
             reserved_buy_fees="0",
-            unsettled_sale_proceeds="0",
+            unsettled_sale_proceeds=str(unsettled),
             dividend_receivable="0",
             market_value=str(market),
             economic_equity=str(self.cash + market),
@@ -132,7 +135,9 @@ class Sim:
             trading_enabled=True,
             broker_observation_at=self.clock.now().timestamp(),
             positions=[
-                dict(security=c, quantity=q, sellable=q, blocked=False) for c, q in self.q.items() if q
+                dict(security=c, quantity=q, sellable=q, blocked=False, position_mode="shared",
+                     cost_amount=str(q*5),symbol_busy=False,account_quantity=q,
+                     broker_quantity=q+int(c in self.mismatch)) for c, q in self.q.items() if q
             ],
         )
 
@@ -325,16 +330,112 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("ask_vs_reference", r["rows"][-1]["quote_facts"])
 
     def test_deadline_cancel_and_independent_buy(self):
+        self.clock = Clock(14, 51)
         sim = Sim(self.clock, {U: 2000, A: -3500})
         sim.hold.add(U)
         r = self.go(sim)
         orders = {b["stock_code"]: b for _, b in sim.submitted}
         self.assertIn(U, orders)
         self.assertIn(A, orders)
-        self.assertEqual(sim.cancels, [(datetime(2026, 11, 5, 14, 30, tzinfo=CN), U)])
+        self.assertEqual(sim.cancels, [(datetime(2026, 11, 5, 14, 55, tzinfo=CN), U)])
         self.assertLess(orders[A]["volume"], 3500)
         self.assertGreaterEqual(sim.cash, 100000)
         self.assertEqual(r["legs"][U + "S"]["status"], "INCOMPLETE")
+
+    def test_buy_can_fill_after_half_hour_without_timeout_cancel(self):
+        self.clock = Clock()
+        sim = Sim(self.clock, {A: -1000})
+        sim.hold.add(A)
+        sim.partial[A] = 100
+        fill_at = self.clock.now() + timedelta(minutes=31)
+
+        def sleep(seconds):
+            self.clock.sleep(seconds)
+            if self.clock.now() >= fill_at:
+                for intent in sim.intents.values():
+                    if intent["state"] != "DONE":
+                        sim.fill(intent, intent["quantity"] - intent["filled"])
+
+        publish(self.plan, sim.plan())
+        result = execute(
+            self.plan, self.root / "run", lambda: sim.client(), mode="send",
+            now=self.clock.now, sleep=sleep, notices=sim.notices,
+        )
+        self.assertEqual(result["status"], "COMPLETE")
+        self.assertEqual(result["legs"][A + "B"]["filled"], sim.submitted[0][1]["volume"])
+        self.assertGreater(result["legs"][A + "B"]["filled"], 100)
+        self.assertEqual(len(sim.submitted), 1)
+        self.assertFalse(sim.cancels)
+        self.assertGreaterEqual(self.clock.now(), fill_at)
+
+    def test_buy_waits_until_daily_deadline_then_cancels(self):
+        self.clock = Clock(14, 20)
+        sim = Sim(self.clock, {A: -1000})
+        sim.hold.add(A)
+        result = self.go(sim)
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertEqual(sim.cancels, [(datetime(2026, 11, 5, 14, 55, tzinfo=CN), A)])
+        self.assertEqual(len(sim.submitted), 1)
+        self.assertEqual(result["reconciliation"]["status"], "RECONCILED")
+
+    def test_late_buy_fill_waits_for_fee_confirmation_from_settlement_start(self):
+        self.clock = Clock()
+        sim = Sim(self.clock, {A: -1000})
+        sim.hold.add(A)
+        fill_at = self.clock.now() + timedelta(minutes=31)
+        fee_at = fill_at + timedelta(seconds=10)
+
+        def sleep(seconds):
+            self.clock.sleep(seconds)
+            for intent in sim.intents.values():
+                if self.clock.now() >= fill_at and intent['filled'] == 0:
+                    sim.fill(intent, intent['quantity'])
+                    intent['fees_confirmed'] = False
+                if self.clock.now() >= fee_at:
+                    intent['fees_confirmed'] = True
+
+        publish(self.plan, sim.plan())
+        result = execute(self.plan, self.root / 'run', lambda: sim.client(), mode='send',
+                         now=self.clock.now, sleep=sleep, notices=sim.notices)
+        self.assertEqual(result['status'], 'COMPLETE')
+        self.assertGreaterEqual(self.clock.now(), fee_at)
+        self.assertFalse(sim.cancels)
+        self.assertEqual(result['reconciliation']['status'], 'RECONCILED')
+
+    def test_sell_can_fill_after_half_hour_and_wait_for_fee_confirmation(self):
+        self.clock = Clock()
+        sim = Sim(self.clock, {A: 1000})
+        sim.hold.add(A)
+        fill_at = self.clock.now() + timedelta(minutes=31)
+        fee_at = fill_at + timedelta(seconds=10)
+
+        def sleep(seconds):
+            self.clock.sleep(seconds)
+            for intent in sim.intents.values():
+                if self.clock.now() >= fill_at and intent['filled'] == 0:
+                    sim.fill(intent, intent['quantity'])
+                    intent['fees_confirmed'] = False
+                if self.clock.now() >= fee_at:
+                    intent['fees_confirmed'] = True
+
+        publish(self.plan, sim.plan())
+        result = execute(self.plan, self.root / 'run', lambda: sim.client(), mode='send',
+                         now=self.clock.now, sleep=sleep, notices=sim.notices)
+        self.assertEqual(result['status'], 'COMPLETE')
+        self.assertEqual(result['legs'][A + 'S']['filled'], sim.submitted[0][1]['volume'])
+        self.assertGreaterEqual(self.clock.now(), fee_at)
+        self.assertFalse(sim.cancels)
+        self.assertEqual(result['reconciliation']['status'], 'RECONCILED')
+
+    def test_sell_waits_until_daily_deadline_then_cancels_once(self):
+        self.clock = Clock(14,45)
+        sim = Sim(self.clock, {A: 1000})
+        sim.hold.add(A)
+        result = self.go(sim)
+        self.assertEqual(result['status'], 'INCOMPLETE')
+        self.assertEqual(sim.cancels, [(datetime(2026,11,5,14,55,tzinfo=CN), A)])
+        self.assertEqual(len(sim.submitted), 1)
+        self.assertEqual(result['reconciliation']['status'], 'RECONCILED')
 
     def test_qdii_cannot_release_nonexistent_cash(self):
         sim = Sim(self.clock, {U: 2000, A: -1000})
@@ -468,7 +569,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(sim.cancels, [])
         self.assertEqual(len([b for _, b in sim.submitted if b["stock_code"] == U]), 1)
 
-    def test_wait_for_domestic_sell_but_not_qdii_sell(self):
+    def test_own_cash_buy_runs_before_domestic_and_qdii_sells_complete(self):
         gold = CODES["gold"]
         sim = Sim(self.clock, {gold: 1000, U: 2000, A: -4500})
         sim.hold.update([gold, U])
@@ -484,10 +585,11 @@ class GatewayTests(unittest.TestCase):
         sim.open = finish_domestic
         result = self.go(sim)
         t = next(t for t, b in sim.submitted if b["stock_code"] == A)
-        self.assertEqual(t.minute, 27)
+        self.assertLess(t.minute, 27)
         self.assertLess(t, sim.cancels[0][0])
         self.assertEqual(result["legs"][gold + "S"]["status"], "FILLED")
         self.assertEqual(result["legs"][U + "S"]["filled"], 0)
+        self.assertGreaterEqual(sim.cash, 100000)
 
     def test_stale_quote_and_unknown_refusal(self):
         sim = Sim(self.clock, {U: -1000})
@@ -577,7 +679,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_confirmed_fees_required_before_domestic_sell_releases_buy(self):
         gold = CODES["gold"]
-        sim = Sim(self.clock, {gold: 1000, A: -2000})
+        sim = Sim(self.clock, {gold: 1000, A: -1000})
         opener = sim.open
 
         def delayed_fee(request, timeout):
@@ -585,12 +687,41 @@ class GatewayTests(unittest.TestCase):
                 for intent in sim.intents.values():
                     if intent["security"] == gold:
                         intent["fees_confirmed"] = self.clock.now().minute >= 27
-            return opener(request, timeout)
+            answer = opener(request, timeout)
+            if request.method == 'POST' and request.full_url.endswith('/orders'):
+                for intent in sim.intents.values():
+                    if intent['security'] == gold:
+                        intent['fees_confirmed'] = False
+            return answer
 
         sim.open = delayed_fee
         self.go(sim)
         buy_time = next(t for t, body in sim.submitted if body["stock_code"] == A)
         self.assertGreaterEqual(buy_time.minute, 27)
+
+    def test_cash_limited_buy_continues_only_remaining_quantity_after_sale(self):
+        gold = CODES['gold']
+        sim = Sim(self.clock, {gold: 2000, A: -3000})
+        sim.hold.add(gold)
+        original = sim.open
+
+        def complete_sell(request, timeout):
+            if self.clock.now().minute >= 27:
+                for intent in sim.intents.values():
+                    if intent['security'] == gold and intent['state'] != 'DONE':
+                        sim.fill(intent, intent['quantity'] - intent['filled'])
+            return original(request, timeout)
+
+        sim.open = complete_sell
+        result = self.go(sim)
+        buys = [(t, b) for t, b in sim.submitted if b['stock_code'] == A]
+        self.assertEqual(len(buys), 2)
+        self.assertLess(buys[0][0].minute, 27)
+        self.assertGreaterEqual(buys[1][0].minute, 27)
+        self.assertNotEqual(buys[0][1]['request_id'], buys[1][1]['request_id'])
+        self.assertLessEqual(sum(b['volume'] for _, b in buys), 3000)
+        self.assertGreaterEqual(sim.cash, 100000)
+        self.assertEqual(result['reconciliation']['status'], 'RECONCILED')
 
     def test_recovery_settles_confirmable_legs_even_if_one_qdii_cannot_cancel(self):
         sim = Sim(self.clock, {U: -2000, SP: -2000})
