@@ -8,6 +8,7 @@ from datetime import datetime,time
 from pathlib import Path
 from decimal import Decimal as D
 import argparse,json,os,shutil,subprocess,traceback
+import re
 import time as wallclock
 from dataclasses import replace
 from .announcements import read,save,scan
@@ -15,8 +16,8 @@ from .config import CODES,BASE,digest
 from .events import CN
 from .gate.account import Account
 from .gate.client import GateClient,Refused,Transport,is_terminal
-from .gate.order_loop import Stop,exclusive_run,StateFile,OrderLoop
-from .execute import execute,check_health,NoticeBlocked,Planner,Settings,DEFAULT_CONFIG
+from .gate.order_loop import Stop,Skip,Wait,LegResult,exclusive_run,StateFile,OrderLoop,session_open
+from .execute import execute,check_health,check_notices,NoticeBlocked,Planner,Settings,DEFAULT_CONFIG
 from . import report
 from .publish import prepare_market,build_plan,publish,load_plan
 from .report import notify
@@ -128,6 +129,116 @@ def nightly(cfg,now):
     save(cfg['run_root']/day/'nightly_result.json',{'status':'READY','execute_date':tomorrow,'plan_id':plan['plan_id'],'inputs':str(inputs),'plan':str(plan_path)})
     return {'status':'READY','execute_date':tomorrow,'plan':str(plan_path),'trade_intents':{c:s for c,s in plan['sides'].items() if s!='HOLD'}}
 
+def prepare_today(cfg,now):
+    """Recover a missing daily plan from the last reconciled close at actual current time."""
+    day=now.date().isoformat();authorize(cfg,day,execution=True)
+    dates=calendar(cfg,day)
+    if day not in dates:return {'status':'NON_TRADING_DAY'}
+    settings=Settings.load(read(DEFAULT_CONFIG))
+    if now.time()>=settings.deadline:return {'status':'DEADLINE','orders_sent':0}
+    plan_path=cfg['plans']/(day+'.json')
+    if plan_path.exists():
+        load_plan(plan_path,day)
+        return {'status':'ALREADY_PREPARED','execute_date':day}
+    folder=cfg['run_root']/day
+    if ((folder/'execution_started.json').exists()
+            or (cfg['run_root']/'execution'/day/'execution_state.json').exists()):
+        raise Stop('Missing plan with prior execution records; reconcile original identity')
+    index=dates.index(day)
+    if index==0:raise Stop('No confirmed previous trading session')
+    ref=dates[index-1]
+    prior_path=cfg['run_root']/ref/'close_status.json'
+    prior=read(prior_path) if prior_path.is_file() else {}
+    g=client(cfg,write=True)
+    qmt_day=day.replace('-','')
+    if qmt_day not in g._call('GET',f'/trading_calendar?market=SH&start_time={qmt_day}&end_time={qmt_day}',scoped=False).get('calendar',[]):
+        raise Stop('QMT does not confirm today as a trading session')
+    reconstructed_at = None
+    if prior.get('status')=='CLOSE_RECONCILED':
+        closing=read(closing_file(cfg,ref))
+    else:
+        closing, reconstructed_at = reconstruct_after_replacement(cfg,g,day,ref)
+    state=scan(cfg['notices'],ref,'2026-11-04')
+    if state['pending']:raise NoticeBlocked('Announcement review pending; no recovery plan published')
+    inputs=folder/('inputs_recovery_'+current_time().strftime('%H%M%S%f'))
+    prepare_market(read(cfg['market_settings']),state,day,inputs,now=current_time())
+    plan=build_plan(inputs,state,closing,current_time(),same_day_recovery=True,
+                    reconstructed_at=reconstructed_at)
+    if reconstructed_at is not None and plan['next_events']:
+        raise Stop('Same-day corporate actions prevent reconstructing the prior session from current holdings')
+    check_notices(cfg['notices'],plan,current_time)
+    Planner(g,plan,settings,current_time).preflight()
+    publish(plan_path,plan)
+    return {'status':'READY','execute_date':day,'reference_date':ref,
+            'prepared_at':plan['prepared_at'],'plan':str(plan_path),
+            'trade_intents':{c:s for c,s in plan['sides'].items() if s!='HOLD'}}
+
+
+def review_previous_replacements(cfg, gate, day, previous_day):
+    if gate.health().get("simulation_replacement_rollover_version") != 1:
+        return []
+    report_day = previous_day.replace("-", "")
+    result = gate.simulation_replacement_review(report_day, reconcile=True)
+    if result.get("event_day") != report_day or not isinstance(result.get("orders"), list):
+        raise Stop("Previous simulation replacement review did not match the trading date")
+    return result["orders"]
+
+
+def run_simulation_rollover_audit(cfg, day, *, after_close=False):
+    script = native_path(cfg["gate_root"])/"scripts"/"simulation_replacement_rollover.py"
+    cmd = [str(native_path(cfg["windows_python"])), "-B", windows_path(script),
+           "--capture-today" if after_close else "--no-mail"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=90)
+        data = json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        data = {"status":"REVIEW_REQUIRED", "error":type(exc).__name__}
+    filename = "simulation_close_capture.json" if after_close else "simulation_rollover_audit.json"
+    save(cfg["run_root"]/day/filename, data)
+    return data
+
+
+def reconstruct_after_replacement(cfg, gate, day, previous_day):
+    pairs = review_previous_replacements(cfg, gate, day, previous_day)
+    if not pairs or any(row["original_state"] != "DONE" or row["replacement_state"] != "DONE" for row in pairs):
+        raise Stop("Previous closing reconciliation or a fully settled replacement archive is required")
+    now_events = gate.events(day.replace("-", ""))
+    native_orders = gate._call("GET", "/orders", scoped=False)["orders"]
+    native_trades = gate._call("GET", "/trades", scoped=False)["trades"]
+    if (gate.intents() or now_events["orders"] or now_events["trades"]
+            or any(r.get("strategy_name") == "v12" for r in native_orders + native_trades)):
+        raise Stop("Cannot reconstruct yesterday after today's simulation activity")
+    old = read(cfg["run_root"]/"execution"/previous_day/"execution_state.json")
+    requests = old["requests"]
+    archived_ids = {r["intent_id"] for r in requests.values() if r["intent_id"]}
+    if not all({r["original_intent_id"], r["replacement_intent_id"]} <= archived_ids for r in pairs):
+        raise Stop("Replacement archive and previous execution journal do not match")
+    for rid, entry in requests.items():
+        if entry["refused"]:
+            continue
+        if not entry["intent_id"]:
+            raise Stop("Previous submission identity is unknown")
+        view = gate.order(entry["intent_id"])
+        if (view["request_id"] != rid or view["strategy_id"] != "v12"
+                or view["trade_day"] != previous_day.replace("-", "") or not is_terminal(view)):
+            raise Stop("Previous fills or fees are not fully reconciled")
+        entry["last"] = view
+    previous = gate.events(previous_day.replace("-", ""))
+    if any(t.get("intent_id") not in archived_ids for t in previous["trades"]):
+        raise Stop("Previous strategy fills are absent from its execution journal")
+    payload = {"requests": requests}
+    report.reconcile(payload, previous["trades"])
+    closing = gate.view()
+    account = Account.parse(closing)
+    if account.reserved or account.unsettled:
+        raise Stop("Reconstructed account still has pending reservations")
+    check = report.closing_check(old["opening"], account, payload["rows"])
+    observed = current_time()
+    save(cfg["run_root"]/day/"reconstructed_replacement_close.json",
+         {"reference_date":previous_day, "observed_at":observed.isoformat(), "reconciliation":check, "pairs":pairs})
+    return closing, observed
+
+
 def run_execution(cfg,now):
     day=now.date().isoformat();approval=authorize(cfg,day)
     if day<approval['first_execution_date']:return {'status':'BEFORE_FIRST_AUTHORIZED_SESSION','orders_sent':0}
@@ -140,8 +251,16 @@ def run_execution(cfg,now):
     g=client(cfg,write=True)
     actual=g._call('GET',f'/trading_calendar?market=SH&start_time={day.replace("-","")}&end_time={day.replace("-","")}',scoped=False)
     if day.replace('-','') not in actual.get('calendar',[]):raise Stop('QMT does not confirm today as a trading session')
+    index=dates.index(day)
+    if index and hasattr(g, 'simulation_replacement_review'):
+        if g.health().get("simulation_replacement_rollover_version") == 1:
+            run_simulation_rollover_audit(cfg,day)
+        review_previous_replacements(cfg,g,day,dates[index-1])
     plan=cfg['plans']/(day+'.json');loaded=load_plan(plan,day)
-    if loaded is None:raise Stop('No published daily plan; do not reuse the first-opening plan')
+    if loaded is None:
+        prepare_today(cfg,current_time())
+        loaded=load_plan(plan,day)
+    if loaded is None:raise Stop('No published daily plan after recovery; no daily orders sent')
     # Catch changes since the prior evening. Pending or changed economic terms
     # block execution rather than silently recalculating today's fixed target.
     state=scan(cfg['notices'],loaded['decision_date'],'2026-11-04')
@@ -151,14 +270,165 @@ def run_execution(cfg,now):
     Settings.load(raw)
     save(execution_config,raw)
     with marker.open('x',encoding='utf8') as f:
-        json.dump({'date':day,'plan_id':loaded['plan_id'],'at':now.isoformat(),'source':'explicit daily simulation authorization'},f)
+        json.dump({'date':day,'plan_id':loaded['plan_id'],'at':now.isoformat(),
+                   'source':'explicit daily simulation authorization','simulation_replacement':True},f)
     print('DAILY_EXECUTOR_STARTED: simulation v12 '+day,flush=True)
     result=execute(plan,cfg['run_root']/'execution',lambda:g,mode='send',notices=cfg['notices'],config=raw,
-                   admission_check=lambda:authorize(cfg,day,execution=True))
+                   admission_check=lambda:authorize(cfg,day,execution=True),allow_simulation_replacement=True,
+                   automatic_simulation_replacement=True)
     save(folder/'execution_result.json',result)
     if result['status']=='STOPPED':
         mail(cfg,folder/'alert_execute',day,'STOPPED','执行安全停止。请检查原委托身份、预留及本地报告。',summary=False)
     return {'status':result['status'],'execute_date':day,'report':str(folder/'execution_result.json')}
+
+def request_simulation_replacement(cfg, now, original):
+    """Queue a single operator-approved replacement for the current executor."""
+    day = now.date().isoformat()
+    authorize(cfg, day, execution=True)
+    if not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{32}", original):
+        raise Stop("A single original intent ID is required")
+    if day not in calendar(cfg, day) or not session_open(now):
+        raise Stop("Simulation replacement requires the active trading session")
+    if execution_status(cfg, day)["status"] != "RUNNING":
+        raise Stop("No running daily executor to own both simulation orders")
+    marker = read(cfg["run_root"] / day / "execution_started.json")
+    if marker.get("date") != day or marker.get("simulation_replacement") is not True:
+        raise Stop("The running executor does not support simulation replacements")
+    journal = cfg["run_root"] / "execution" / day
+    deadline = Settings.load(read(journal / "execution_config.json")).deadline
+    if now.time() >= deadline:
+        raise Stop("Simulation replacement cutoff passed")
+    plan = load_plan(cfg["plans"] / (day + ".json"), day)
+    if plan is None or plan["plan_id"] != marker["plan_id"]:
+        raise Stop("Original daily plan does not match the running executor")
+    entries = read(journal / "execution_state.json")["requests"]
+    parents = [entry for entry in entries.values() if entry.get("intent_id") == original]
+    if len(parents) != 1 or parents[0]["request"].get("simulation_replaces"):
+        raise Stop("Original intent is not a regular order in this journal")
+    cmd = journal / "simulation_replacements" / (original + ".json")
+    if cmd.exists():
+        return {"status": "ALREADY_REQUESTED", "date": day}
+    g = client(cfg, write=True)
+    if g.health().get("simulation_order_replacement_enabled") is not True:
+        raise Stop("Simulation gateway replacement is not enabled")
+    order = g.order(original)
+    code = parents[0]["request"]["stock_code"]
+    if (order.get("strategy_id") != "v12" or order.get("trade_day") != day.replace("-", "")
+            or order.get("security") != code or plan["sides"].get(code) != order.get("side")
+            or order.get("state") != "CANCEL_PENDING"):
+        raise Stop("Original order is not a pending cancellation under today's plan")
+    check_notices(cfg["notices"], plan, current_time)
+    if not session_open(current_time()) or current_time().time() >= deadline:
+        raise Stop("Simulation replacement cutoff passed")
+    save(cmd, {"date": day, "plan_id": plan["plan_id"], "original_intent": original})
+    return {"status": "QUEUED", "date": day, "security": code, "original_intent": original}
+
+
+def take_over_simulation_replacement(cfg, now, original):
+    """Take over a stopped, single-order daily journal after an authorized simulation reload."""
+    day = now.date().isoformat()
+    authorize(cfg, day, execution=True)
+    if not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{32}", original):
+        raise Stop("A single original intent ID is required")
+    if day not in calendar(cfg, day) or not session_open(now):
+        raise Stop("Simulation takeover requires the active trading session")
+    if execution_status(cfg, day)["status"] not in ("STARTED_WITHOUT_RUNNING_EXECUTOR", "STOPPED"):
+        raise Stop("Original daily executor must already have stopped without a final report")
+    folder = cfg["run_root"] / day
+    journal = cfg["run_root"] / "execution" / day
+    plan = load_plan(cfg["plans"] / (day + ".json"), day)
+    marker = read(folder / "execution_started.json")
+    if plan is None or marker.get("date") != day or marker.get("plan_id") != plan["plan_id"]:
+        raise Stop("Original daily plan does not match the stopped executor")
+    raw = read(journal / "execution_config.json")
+    settings = Settings.load(raw)
+    if now.time() >= settings.deadline:
+        raise Stop("Simulation replacement cutoff passed")
+
+    with exclusive_run(journal):
+        if not (journal / "execution_state.json").is_file():
+            raise Stop("Original journal changed before handoff")
+        state = StateFile(journal / "execution_state.json",
+                          dict(day=day, strategy="v12", plan_id=plan["plan_id"], config=digest(raw)))
+        entries = list(state.data["requests"].values())
+        if (len(entries) != 1 or entries[0].get("intent_id") != original
+                or entries[0]["request"].get("simulation_replaces") or "opening" not in state.data):
+            raise Stop("Takeover requires exactly one known original intent and its opening snapshot")
+        entry = entries[0]
+        old_result_path=folder/"execution_result.json"
+        if old_result_path.exists():
+            old_result=read(old_result_path)
+            code=entry["request"]["stock_code"]
+            rows=[row for row in old_result.get("legs",{}).values() if row.get("code")==code]
+            if (old_result.get("status")!="STOPPED" or old_result.get("plan_id")!=plan["plan_id"]
+                    or len(rows)!=1 or rows[0].get("status")!="UNRESOLVED"
+                    or not any(text in str(rows[0].get("reason","")).lower()
+                               for text in ("cancellation unresolved", "cancellation unconfirmed"))):
+                raise Stop("Existing execution result is not isolated to the original pending cancellation")
+            previous=folder/"execution_before_pending_replacement.json"
+            if previous.exists():
+                raise Stop("Replacement handoff was already recorded")
+        g = client(cfg, write=True)
+        if g.health().get("simulation_order_replacement_enabled") is not True:
+            raise Stop("Simulation gateway replacement is not enabled")
+        if [row["intent_id"] for row in g.intents()] != [original]:
+            raise Stop("Takeover requires one matching unsettled V12 intent")
+        order = g.order(original)
+        code = entry["request"]["stock_code"]
+        if (order["state"] != "CANCEL_PENDING" or order["trade_day"] != day.replace("-", "")
+                or order["security"] != code or plan["sides"].get(code) != order["side"]):
+            raise Stop("Original is not a pending cancellation under today's plan")
+        planner = Planner(g, plan, settings, current_time)
+        planner.shares = state.data["opening"]["quantities"].copy()
+        leg = next(item for item in planner.legs() if item.code == code)
+        result = LegResult(leg, requested=entry["facts"]["desired_quantity"])
+
+        def admission(request=None):
+            authorize(cfg, day, execution=True)
+            check_notices(cfg["notices"], plan, current_time)
+
+        admission()
+        if old_result_path.exists():
+            save(previous,old_result)
+        payload = dict(status="STOPPED", execute_date=day, mode="daily-simulation",
+                       plan_id=plan["plan_id"], legs={})
+        loop = OrderLoop(g, state, None, now=current_time, sleep=wallclock.sleep,
+                         quote_age=settings.quote_max_age_seconds, cancel_check=planner.cancel_check,
+                         submit_check=admission, make_replacement=planner.replacement_request)
+        try:
+            loop.resume_simulation_replacement(result, entry)
+            end = planner.account()
+            if g.intents() or end.reserved or end.unsettled:
+                raise Stop("Replacement pair still has unsettled orders")
+            payload["requests"] = state.data["requests"]
+            report.reconcile(payload, g.trades())
+            payload["reconciliation"] = report.closing_check(state.data["opening"], end, payload["rows"])
+            payload["status"] = "COMPLETE" if result.status == "FILLED" else "INCOMPLETE"
+            planner.shares = end.quantities.copy()
+            for other in planner.legs():
+                if other.code == code:
+                    continue
+                reason = "OUTSIDE_REPLACEMENT_HANDOFF"
+                try:
+                    planner.make_request(other, 1)
+                except (Skip, Wait) as exc:
+                    reason = str(exc)
+                status = "SATISFIED" if reason == "TARGET_REACHED" else "INCOMPLETE"
+                if status == "INCOMPLETE":
+                    payload["status"] = status
+                payload["legs"][other.key] = dict(code=other.code, side=other.side, status=status,
+                                                  filled=0, requested=None, reason=reason)
+        except (Stop, Skip, Wait, Transport, Refused, ValueError) as exc:
+            payload.update(status="STOPPED", message=str(exc))
+            raise
+        finally:
+            payload["requests"] = state.data["requests"]
+            payload["legs"][leg.key] = dict(code=code, side=leg.side, status=result.status,
+                requested=result.requested, filled=result.filled, reason=result.reason, intents=result.intents)
+            save(folder / "execution_result.json", payload)
+        return {"status": payload["status"], "date": day, "security": code,
+                "report": str(folder / "execution_result.json")}
+
 
 def continue_buys(cfg,now,codes,after_intent=None):
     """Explicit operator continuation of confirmed terminal buys in the same journal."""
@@ -198,7 +468,6 @@ def continue_buys(cfg,now,codes,after_intent=None):
             raise Stop('QMT does not confirm today as a trading session')
         current=scan(cfg['notices'],plan['decision_date'],'2026-11-04')
         if current['pending']:raise NoticeBlocked('Announcement review pending')
-        from .execute import check_notices
         def admission(request=None):
             authorize(cfg,day,execution=True)
             check_notices(cfg['notices'],plan,current_time)
@@ -263,6 +532,8 @@ def close_day(cfg,now):
     day=now.date().isoformat();dates=calendar(cfg,day)
     if day not in dates:return {'status':'NON_TRADING_DAY'}
     if now.time()<time(15,5):return {'status':'WAIT_FOR_CLOSE','orders_sent':0}
+    if "gate_root" in cfg and "windows_python" in cfg:
+        run_simulation_rollover_audit(cfg,day,after_close=True)
     settlement=settle_existing_orders(cfg,day,now)
     if settlement is None and day>=read(cfg['authorization_file'])['first_execution_date']:
         today_plan=load_plan(cfg['plans']/(day+'.json'),day)
@@ -351,7 +622,7 @@ def execution_status(cfg,day):
         if str(exc)=='Another executor owns this run':return {'status':'RUNNING','date':day}
         raise
 
-def dispatch(settings_path,phase,*,now=None,codes=None,after_intent=None):
+def dispatch(settings_path,phase,*,now=None,codes=None,after_intent=None,take_over=False):
     cfg=configuration(settings_path);cfg['_settings_path']=str(native_path(settings_path))
     now=now or datetime.now(CN);day=now.date().isoformat()
     if phase=='status':return execution_status(cfg,day)
@@ -366,6 +637,10 @@ def dispatch(settings_path,phase,*,now=None,codes=None,after_intent=None):
             elif phase=='discover':result=discover(cfg,now)
             elif phase=='review-alert':result=review_alert(cfg,now)
             elif phase=='continue-buy':result=continue_buys(cfg,now,codes,after_intent)
+            elif phase=='simulation-replace':
+                replace_order = take_over_simulation_replacement if take_over else request_simulation_replacement
+                result = replace_order(cfg,now,after_intent)
+            elif phase=='prepare-today':result=prepare_today(cfg,now)
             else:raise ValueError('Explicit phase required')
             save(cfg['run_root']/day/(phase+'_status.json'),result)
             return result
@@ -393,10 +668,11 @@ def dispatch(settings_path,phase,*,now=None,codes=None,after_intent=None):
         raise
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('phase',choices=['nightly','execute','close','discover','review-alert','status','continue-buy'])
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('phase',choices=['nightly','execute','close','discover','review-alert','status','continue-buy','simulation-replace','prepare-today'])
     p.add_argument('--settings',default='runtime/daily_sim/settings.json');p.add_argument('--codes',nargs='+')
-    p.add_argument('--after-intent');a=p.parse_args()
-    try:print(json.dumps(dispatch(a.settings,a.phase,codes=a.codes,after_intent=a.after_intent),ensure_ascii=False))
+    p.add_argument('--after-intent');p.add_argument('--take-over',action='store_true');a=p.parse_args()
+    if a.take_over and a.phase!='simulation-replace':p.error('--take-over requires simulation-replace')
+    try:print(json.dumps(dispatch(a.settings,a.phase,codes=a.codes,after_intent=a.after_intent,take_over=a.take_over),ensure_ascii=False))
     except Exception:print('DAILY_OPERATION_STOPPED: inspect private phase report; no exception details or secrets printed');raise SystemExit(1)
 
 if __name__=='__main__':main()

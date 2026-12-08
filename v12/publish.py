@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import date, datetime, time
+from dataclasses import replace
 from hashlib import sha256
 import getpass
 import http.client
@@ -185,18 +186,23 @@ def prepare_market(settings, notices, day, out, *, fetch=history_bars, now=None)
     return session
 
 
-def build_plan(inputs, notices, view, now, *, opening_receipt=None):
+def build_plan(inputs, notices, view, now, *, opening_receipt=None, same_day_recovery=False,
+               reconstructed_at=None):
     root = Path(inputs)
     session = read(root / "session.json")
     settings = read(root / "settings.json")
     day = session["date"]
     dates = window(settings["calendar"], day, 63)
     ref = dates[-1]
+    if same_day_recovery and (
+        opening_receipt is not None or now.date().isoformat() != day or now.time() >= time(14,55)
+    ):
+        raise ValueError("Same-day recovery requires today's ordinary plan before 14:55")
     if (
         date.fromisoformat(day).weekday() >= 5
         or ref != session["reference_date"]
         or now < datetime.combine(date.fromisoformat(ref), time(17), CN)
-        or now >= datetime.combine(date.fromisoformat(day), time(0), CN)
+        or (not same_day_recovery and now >= datetime.combine(date.fromisoformat(day), time(0), CN))
     ):
         raise ValueError("Publish after 17:00 on the decision session for its next trading day")
     reviewed = reviewed_actions(notices, ref, now)
@@ -209,12 +215,19 @@ def build_plan(inputs, notices, view, now, *, opening_receipt=None):
         raise ValueError("Changed or incomplete signal inputs")
     cutoff = stamp(session["as_of"])
     observed = datetime.fromtimestamp(view["broker_observation_at"], CN)
+    if reconstructed_at is not None:
+        if (not same_day_recovery or opening_receipt is not None
+                or reconstructed_at.date().isoformat() != day
+                or not observed <= reconstructed_at <= now):
+            raise ValueError("Expected an actual same-day reconstruction time")
+        observed = reconstructed_at
     if (
         not datetime.combine(date.fromisoformat(ref), time(15), CN) <= cutoff <= now
         or observed > now
     ):
         raise ValueError("Expected a completed closing observation")
-    if opening_receipt is None and (str(observed.date()) != ref or observed.time() < time(15)):
+    if (opening_receipt is None and reconstructed_at is None
+            and (str(observed.date()) != ref or observed.time() < time(15))):
         raise ValueError("Expected a completed closing observation")
     panel = pd.read_csv(root / "returns.csv", index_col=0)
     if list(panel.index) != dates:
@@ -227,7 +240,9 @@ def build_plan(inputs, notices, view, now, *, opening_receipt=None):
     if set(prices) != set(CODES.values()) or any(money(p, "reference") <= 0 for p in prices.values()):
         raise ValueError("Ten positive reference closes required")
     value = sum(money(prices[c], c) * q for c, q in acct.quantities.items())
-    if abs(value - acct.market_value) > D(".01") * max(1, sum(q > 0 for q in acct.quantities.values())):
+    if reconstructed_at is not None:
+        acct = replace(acct, market_value=value)
+    elif abs(value - acct.market_value) > D(".01") * max(1, sum(q > 0 for q in acct.quantities.values())):
         raise ValueError("Closing prices and strategy closing NAV disagree")
     if acct.nav <= 0:
         raise ValueError("A positive strategy closing NAV is required")
@@ -266,6 +281,10 @@ def build_plan(inputs, notices, view, now, *, opening_receipt=None):
     )
     if opening is not None:
         payload.update(reference_kind="INITIAL_CASH", opening_reference=opening)
+    if same_day_recovery:
+        payload.update(preparation_mode="SAME_DAY_RECOVERY", prepared_at=now.isoformat())
+    if reconstructed_at is not None:
+        payload["close_source"] = "RECONSTRUCTED_UNTRADED"
     return {**payload, "plan_id": digest(payload)}
 
 
@@ -313,6 +332,21 @@ def load_plan(path, today):
     ):
         raise ValueError("Invalid or altered V12 plan")
     scale = money(plan["scale"], "scale")
+    if 'preparation_mode' in plan or 'prepared_at' in plan:
+        prepared = stamp(plan.get('prepared_at'))
+        if (plan.get('preparation_mode') != 'SAME_DAY_RECOVERY'
+                or prepared.date().isoformat() != plan['execute_date']
+                or prepared.time() >= time(14,55)
+                or stamp(plan['data_asof']) > prepared
+                or 'opening_reference' in plan):
+            raise ValueError('Invalid same-day recovery publication time')
+    if "close_source" in plan:
+        observed = stamp(plan["view_asof"])
+        if (plan["close_source"] != "RECONSTRUCTED_UNTRADED"
+                or plan.get("preparation_mode") != "SAME_DAY_RECOVERY"
+                or observed.date().isoformat() != plan["execute_date"]
+                or observed > stamp(plan["prepared_at"])):
+            raise ValueError("Invalid reconstructed closing reference")
     vol = money(plan["predicted_vol"], "vol")
     nav = money(plan["reference_nav"], "reference NAV")
     epsilon = D("1e-12")

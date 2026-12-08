@@ -320,10 +320,10 @@ class Planner:
                 )
         return result
 
-    def make_request(self, leg, attempt, filled=0, remaining=None):
+    def make_request(self, leg, attempt, filled=0, remaining=None, *, replacement=None):
         c, side = leg.code, leg.side
         acct = self.account()
-        if c in acct.busy:
+        if c in acct.busy and replacement is None:
             raise Wait("SHARED_SYMBOL_BUSY")
         if c in acct.blocked:
             raise Skip("POSITION_BLOCKED")
@@ -341,7 +341,14 @@ class Planner:
             raise Skip("TARGET_REACHED")
         facts["desired_quantity"] = need
         if side == "SELL":
-            need = min(need, acct.sellable[c])
+            sellable = acct.sellable[c]
+            if replacement is not None:
+                old_left = replacement["quantity"] - replacement["filled"]
+                native = [p for p in self.gate.positions() if p.get("stock_code") == c]
+                if len(native) != 1 or type(native[0].get("can_use_volume")) is not int:
+                    raise Stop("Replacement requires a verified native sellable quantity")
+                sellable = min(native[0]["can_use_volume"], acct.quantities[c] - old_left)
+            need = min(need, max(0, sellable))
             if need != acct.quantities[c]:
                 need = need // 100 * 100
             if not need:
@@ -357,6 +364,8 @@ class Planner:
             working = {}
             for item in self.gate.intents():
                 if item.get("side") == "BUY" and item.get("state") != "DONE":
+                    if replacement is not None and item["intent_id"] == replacement["intent_id"]:
+                        continue  # The original cash stays reserved; these orders cover the same target.
                     detail = self.gate.order(item["intent_id"])
                     if (
                         detail.get("strategy_id") != "v12"
@@ -414,6 +423,10 @@ class Planner:
             fee_ceiling=str(fee_ceiling(need, price)),
             order_remark=rid,
         )
+        if replacement is not None:
+            rid = f"sim-replace:{replacement['intent_id']}"
+            req.update(request_id=rid, order_remark=rid, simulation_replaces=replacement["intent_id"],
+                       reference_price=str(facts["reference_price"]))
         if (
             not 0
             <= (self.now() - datetime.fromisoformat(facts["source_at"])).total_seconds()
@@ -421,6 +434,14 @@ class Planner:
         ):
             raise Wait("QUOTE_EXPIRED_DURING_BUDGET")
         return req, facts
+
+    def replacement_request(self, result, original):
+        parent = original["last"]
+        filled = result.filled + parent["filled"]
+        remaining = min(result.requested - filled, parent["quantity"] - parent["filled"])
+        if remaining <= 0:
+            raise Skip("TARGET_REACHED")
+        return self.make_request(result.leg, 0, filled, remaining, replacement=parent)
 
 
 def execute(
@@ -440,6 +461,8 @@ def execute(
     resume_unsubmitted=False,
     only_codes=None,
     admission_check=None,
+    allow_simulation_replacement=False,
+    automatic_simulation_replacement=False,
 ):
     if mode not in ("dry-run", "send", "trial-send"):
         raise ValueError("Explicit dry-run, send or trial-send required")
@@ -574,6 +597,26 @@ def execute(
                         rid = scope.request_id(leg, attempt)
                         request.update(request_id=rid, order_remark=rid)
                     return request, facts
+
+                def make_replacement(result, original):
+                    parent = original["last"]
+                    command = state_folder / "simulation_replacements" / (parent["intent_id"] + ".json")
+                    if command.is_file():
+                        if read(command) != {"plan_id": plan["plan_id"], "date": today,
+                                              "original_intent": parent["intent_id"]}:
+                            raise Stop("Replacement authorization differs from the original daily run")
+                    else:
+                        requested = parent.get("cancel_requested_at")
+                        if (not automatic_simulation_replacement or type(requested) not in (int, float)
+                                or not now().timestamp() - requested >= 60):
+                            return None
+                        if gate.health().get("simulation_order_replacement_enabled") is not True:
+                            return None
+                    try:
+                        return planner.replacement_request(result, original)
+                    except (Wait, Skip):
+                        return None  # The original order remains under observation.
+
                 if mode == "dry-run":
                     for leg in legs:
                         try:
@@ -605,6 +648,8 @@ def execute(
                         submit_check=submission_check,
                         single_attempt=trial is not None,
                         shared_positions=True,
+                        make_replacement=make_replacement
+                        if allow_simulation_replacement and trial is None and scope is None else None,
                     ).run(legs)
                     submission_check()
                     payload["legs"] = {

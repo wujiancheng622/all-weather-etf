@@ -176,6 +176,7 @@ class OrderLoop:
         submit_check=None,
         single_attempt=False,
         shared_positions=False,
+        make_replacement=None,
     ):
         self.client, self.state, self.make_request = client, state, make_request
         self.now, self.sleep = now, sleep
@@ -186,6 +187,7 @@ class OrderLoop:
         self.submit_check = submit_check
         self.single_attempt = single_attempt
         self.shared_positions = shared_positions
+        self.make_replacement = make_replacement
         self._last_cancel = None
 
     def submit(self, entry, deadline):
@@ -251,6 +253,8 @@ class OrderLoop:
             raise Stop(f"{rid}: inconsistent intent identity or fill")
         if intent["filled"] < (entry.get("last") or {}).get("filled", 0):
             raise Stop(f"{rid}: cumulative fill went backwards")
+        if req.get("simulation_replaces") != intent.get("simulation_replaces"):
+            raise Stop(f"{rid}: replacement parent differs from persisted request")
         keep = (
             "intent_id",
             "strategy_id",
@@ -263,6 +267,7 @@ class OrderLoop:
             "fees_confirmed",
             "final_fee_cents",
             "reason",
+            "cancel_requested_at",
         )
         self.state.note(
             rid, last={k: intent[k] for k in keep if k in intent}, refresh_failing_since=None
@@ -317,12 +322,71 @@ class OrderLoop:
                 confirmed = self.refresh(entry)
                 if confirmed and is_terminal(confirmed):
                     return confirmed
+                if (self.make_replacement is not None and confirmed
+                        and confirmed.get("state") == "CANCEL_PENDING"
+                        and confirmed.get("reason") == "BROKER_ORDER_STILL_WORKING"
+                        and type(confirmed.get("cancel_requested_at")) in (int, float)
+                        and self.now() < deadline):
+                    return None
                 raise UnresolvedCancel(f"{rid}: cancellation unresolved; inspect before retry") from None
         return None
+
+    def _try_replacement(self, result, original):
+        view = original.get("last") or {}
+        if (self.make_replacement is None or view.get("state") != "CANCEL_PENDING"
+                or view.get("reason") != "BROKER_ORDER_STILL_WORKING"
+                or original.get("refresh_failing_since")
+                or self.now() >= result.leg.deadline or not session_open(self.now())):
+            return None
+        parent = original["intent_id"]
+        rid = f"sim-replace:{parent}"
+        if rid in self.state.data["requests"]:
+            return None
+        candidate = self.make_replacement(result, original)
+        if candidate is None:
+            return None
+        request, facts = candidate
+        entry = self.state.put_request(result.leg, request)
+        self.state.note(rid, facts=facts)
+        self.submit(entry, result.leg.deadline)
+        return None if entry["refused"] else entry
+
+    def _service_replacement(self, result, entries):
+        leg = result.leg
+        for entry in entries:
+            if not is_terminal(entry.get("last") or {}):
+                self.service(entry, wait=None, deadline=leg.deadline)
+        if not all(is_terminal(entry.get("last") or {}) for entry in entries):
+            return
+        result.filled += sum(entry["last"]["filled"] for entry in entries)
+        result.intents.extend(entry["intent_id"] for entry in entries)
+        if result.filled == result.requested:
+            result.status, result.reason = "FILLED", ""
+        else:
+            result.status = "INCOMPLETE"
+            result.reason = ("SIM_REPLACEMENT_EXCESS_FILL" if result.filled > result.requested
+                             else "SIM_REPLACEMENT_REMAINDER")
+
+    def resume_simulation_replacement(self, result, original):
+        """A stopped operator session may hand off one known original, never the full plan."""
+        self.refresh(original)
+        replacement = self._try_replacement(result, original)
+        if replacement is None:
+            raise Stop("Original replacement was not accepted; inspect the original journal")
+        print("SIMULATION_REPLACEMENT_TRACKING_BOTH_ORDERS", flush=True)
+        while result.status == "PENDING":
+            try:
+                self._service_replacement(result, (original, replacement))
+            except UnresolvedCancel as exc:
+                result.status, result.reason = "UNRESOLVED", str(exc)
+            if result.status == "PENDING":
+                self.sleep(self.policy.poll_seconds)
+        return result
 
     def run(self, legs):
         results = {leg.key: LegResult(leg) for leg in legs}
         retry_at, working, repriced, settled = {}, {}, set(), {}
+        replacements = {}
         sells = [r for r in results.values() if r.leg.side == "SELL"]
         while any(r.status == "PENDING" for r in results.values()):
             if self.submit_check is not None:
@@ -331,17 +395,30 @@ class OrderLoop:
                 leg = r.leg
                 if r.status != "PENDING":
                     continue
+                if leg.key in replacements:
+                    try:
+                        self._service_replacement(r, replacements[leg.key])
+                    except UnresolvedCancel as exc:
+                        r.status, r.reason = "UNRESOLVED", str(exc)
+                    continue
                 if leg.key in working:
                     entry = working[leg.key]
                     try:
                         answer = self.service(entry, wait=leg.wait_seconds, deadline=leg.deadline)
                     except UnresolvedCancel as exc:
+                        replacement = self._try_replacement(r, entry)
+                        if replacement is not None:
+                            replacements[leg.key] = (entry, replacement)
+                            continue
                         if not leg.deferrable:
                             raise
                         r.status, r.reason = "UNRESOLVED", str(exc)
                         del working[leg.key]
                         continue
                     if answer is None:
+                        replacement = self._try_replacement(r, entry)
+                        if replacement is not None:
+                            replacements[leg.key] = (entry, replacement)
                         continue
                     del working[leg.key]
                     r.intents.append(entry["intent_id"])

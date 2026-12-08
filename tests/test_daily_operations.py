@@ -37,6 +37,21 @@ class DailyOperationTests(unittest.TestCase):
             r=daily.run_execution(self.cfg,datetime(2026,11,10,9,10,tzinfo=CN))
         self.assertEqual(r['status'],'ALREADY_STARTED_USE_ORIGINAL_JOURNAL')
 
+    def test_prepare_today_rejects_missing_plan_with_prior_execution(self):
+        folder=self.cfg['run_root']/'2026-11-10';folder.mkdir(parents=True)
+        (folder/'execution_started.json').write_text('{}')
+        with patch.object(daily,'client',side_effect=AssertionError('must not connect')):
+            with self.assertRaisesRegex(Stop,'prior execution records'):
+                daily.prepare_today(self.cfg,datetime(2026,11,10,9,40,tzinfo=CN))
+
+    def test_prepare_today_existing_plan_only_validates_without_replacing(self):
+        self.cfg['plans'].mkdir();path=self.cfg['plans']/'2026-11-10.json';path.write_text('immutable')
+        with patch.object(daily,'load_plan',return_value={'plan_id':'existing'}),\
+             patch.object(daily,'client',side_effect=AssertionError('must not connect')):
+            result=daily.prepare_today(self.cfg,datetime(2026,11,10,9,40,tzinfo=CN))
+        self.assertEqual(result['status'],'ALREADY_PREPARED')
+        self.assertEqual(path.read_text(),'immutable')
+
     def test_local_status_distinguishes_not_started_running_and_finished(self):
         day='2026-11-10';folder=self.cfg['run_root']/day
         self.assertEqual(daily.execution_status(self.cfg,day)['status'],'NOT_STARTED')
@@ -48,9 +63,124 @@ class DailyOperationTests(unittest.TestCase):
 
     def test_absent_plan_does_not_fall_back_to_first_opening(self):
         fake=SimpleNamespace(_call=lambda *a,**k:{'calendar':['20261110']})
-        with patch.object(daily,'client',return_value=fake),patch.object(daily,'execute',side_effect=AssertionError('no plan')):
-            with self.assertRaisesRegex(Stop,'No published daily plan'):
+        with patch.object(daily,'client',return_value=fake),patch.object(daily,'execute',side_effect=AssertionError('no plan')),\
+             patch.object(daily,'prepare_today',side_effect=Stop('No reconciled close available')):
+            with self.assertRaisesRegex(Stop,'No reconciled close'):
                 daily.run_execution(self.cfg,datetime(2026,11,10,9,5,tzinfo=CN))
+
+    def test_missing_plan_is_recovered_before_starting_executor(self):
+        now=datetime(2026,11,10,9,40,tzinfo=CN)
+        fake=SimpleNamespace(_call=lambda *a,**k:{'calendar':['20261110']})
+        plan={'plan_id':'recovered-daily-plan','decision_date':'2026-11-09'}
+        self.cfg['notices']=self.root/'notices.json'
+        with patch.object(daily,'client',return_value=fake),\
+             patch.object(daily,'load_plan',side_effect=[None,plan]),\
+             patch.object(daily,'prepare_today',return_value={'status':'READY'}) as recover,\
+             patch.object(daily,'scan',return_value={'pending':[]}),\
+             patch.object(daily,'current_time',return_value=now),\
+             patch.object(daily,'execute',return_value={'status':'COMPLETE'}) as run:
+            result=daily.run_execution(self.cfg,now)
+        self.assertEqual(result['status'],'COMPLETE')
+        recover.assert_called_once_with(self.cfg,now)
+        self.assertEqual(run.call_count,1)
+        marker=json.loads((self.cfg['run_root']/'2026-11-10'/'execution_started.json').read_text())
+        self.assertEqual(marker['plan_id'],plan['plan_id'])
+
+    def test_replacement_request_requires_live_capable_executor_and_writes_once(self):
+        now=datetime(2026,11,10,14,30,tzinfo=CN)
+        day=now.date().isoformat()
+        run=self.cfg['run_root']/day
+        journal=self.cfg['run_root']/'execution'/day
+        original='f'*32
+        marker=run/'execution_started.json'
+        daily.save(marker,{'date':day,'plan_id':'planned'})
+        with patch.object(daily,'execution_status',return_value={'status':'RUNNING'}),\
+             patch.object(daily,'client',side_effect=AssertionError('old runner must not submit')):
+            with self.assertRaisesRegex(Stop,'does not support'):
+                daily.request_simulation_replacement(self.cfg,now,original)
+
+        daily.save(marker,{'date':day,'plan_id':'planned','simulation_replacement':True})
+        daily.save(journal/'execution_config.json',daily.read(daily.DEFAULT_CONFIG))
+        daily.save(journal/'execution_state.json',{'requests':{
+            'original':{'intent_id':original,'request':{'stock_code':'513500.SH'}}}})
+        self.cfg['notices']=self.root/'notices.json'
+        plan={'plan_id':'planned','sides':{'513500.SH':'SELL'}}
+        fake=SimpleNamespace(health=lambda: {'simulation_order_replacement_enabled':True},
+            order=lambda i: {'strategy_id':'v12','trade_day':'20261110','security':'513500.SH',
+                             'side':'SELL','state':'CANCEL_PENDING'})
+        with patch.object(daily,'execution_status',return_value={'status':'RUNNING'}),\
+             patch.object(daily,'load_plan',return_value=plan),patch.object(daily,'client',return_value=fake),\
+             patch.object(daily,'current_time',return_value=now),patch.object(daily,'check_notices'):
+            self.assertEqual(daily.request_simulation_replacement(self.cfg,now,original)['status'],'QUEUED')
+            self.assertEqual(daily.request_simulation_replacement(self.cfg,now,original)['status'],'ALREADY_REQUESTED')
+        self.assertEqual(daily.read(journal/'simulation_replacements'/(original+'.json')),
+                         {'date':day,'plan_id':'planned','original_intent':original})
+
+    def test_replacement_takeover_refuses_live_controller_and_extra_requests(self):
+        now=datetime(2026,11,10,14,30,tzinfo=CN)
+        day=now.date().isoformat()
+        original='f'*32
+        run=self.cfg['run_root']/day
+        journal=self.cfg['run_root']/'execution'/day
+        daily.save(run/'execution_started.json',{'date':day,'plan_id':'plan'})
+        raw=daily.read(daily.DEFAULT_CONFIG)
+        daily.save(journal/'execution_config.json',raw)
+        daily.save(journal/'execution_state.json',
+                   {'identity':{'day':day,'strategy':'v12','config':digest(raw),'plan_id':'plan'},
+                    'opening':{},'requests':{'parent':{'intent_id':original,'request':{}},
+                                             'other':{'intent_id':None,'request':{}}}})
+        with patch.object(daily,'client',side_effect=AssertionError('must not contact gateway')),\
+             patch.object(daily,'load_plan',return_value={'plan_id':'plan'}),\
+             patch.object(daily,'execution_status',return_value={'status':'RUNNING'}) as status:
+            with self.assertRaisesRegex(Stop,'must already have stopped'):
+                daily.take_over_simulation_replacement(self.cfg,now,original)
+            status.return_value={'status':'STARTED_WITHOUT_RUNNING_EXECUTOR'}
+            with self.assertRaisesRegex(Stop,'requires exactly one known original intent'):
+                daily.take_over_simulation_replacement(self.cfg,now,original)
+        self.assertFalse((run/'execution_result.json').exists())
+
+    def test_prior_replacement_review_keeps_both_late_and_zero_fill_rows(self):
+        fake=SimpleNamespace(health=lambda: {'simulation_replacement_rollover_version':1},
+            simulation_replacement_review=lambda d, *, reconcile: {'event_day':d,'orders':[
+                {'security':'513500.SH','side':'SELL','late_original_filled':100,'replacement_filled':300},
+                {'security':'511260.SH','side':'BUY','late_original_filled':0,'replacement_filled':100}]})
+        rows=daily.review_previous_replacements(self.cfg,fake,'2026-11-11','2026-11-10')
+        self.assertEqual([row['late_original_filled'] for row in rows],[100,0])
+
+    def test_replacement_close_reconstruction_uses_all_confirmed_fills(self):
+        today='2026-11-10'
+        prior='2026-11-09'
+        now=datetime(2026,11,10,9,20,tzinfo=CN)
+        sim=Sim(Clock(),{})
+        code='513500.SH'
+        expected=sim.q.copy()
+        sim.q[code]-=200
+        initial_cash=sim.cash
+        sim.cash+=990
+        records={}
+        details={}
+        trades=[]
+        for rid,iid in [('parent','p'),('replacement','r')]:
+            records[rid]={'intent_id':iid,'refused':None,'request':{'stock_code':code,
+                'direction':24,'volume':100,'limit_price':'5'}}
+            details[iid]={'intent_id':iid,'strategy_id':'v12','request_id':rid,'trade_day':'20261109',
+                          'state':'DONE','filled':100,'fees_confirmed':True,'final_fee_cents':500}
+            trades.append({'intent_id':iid,'order_id':iid,'traded_id':iid,
+                           'traded_volume':100,'traded_amount':'500','commission':5})
+        daily.save(self.cfg['run_root']/'execution'/prior/'execution_state.json',
+                   {'opening':{'quantities':expected,'cash_plus_receivable':str(initial_cash)},
+                    'requests':records})
+        pair={'original_intent_id':'p','replacement_intent_id':'r','original_state':'DONE','replacement_state':'DONE'}
+        gateway=SimpleNamespace(events=lambda d:{'trades':trades if d=='20261109' else [],'orders':[]},
+                                intents=lambda:[],view=sim.view,order=lambda i:details[i],
+                                _call=lambda method,path,**kwargs:{path[1:]:[]})
+        with patch.object(daily,'review_previous_replacements',return_value=[pair]),\
+             patch.object(daily,'current_time',return_value=now):
+            view, observed=daily.reconstruct_after_replacement(self.cfg,gateway,today,prior)
+        self.assertEqual(observed,now)
+        self.assertEqual(next(x['quantity'] for x in view['positions'] if x['security']==code),expected[code]-200)
+        self.assertEqual(daily.read(self.cfg['run_root']/today/'reconstructed_replacement_close.json')
+                         ['reconciliation']['status'],'RECONCILED')
 
     def test_unconfirmed_future_calendar_is_not_guessed(self):
         with self.assertRaisesRegex(Stop,'expired'):daily.calendar(self.cfg,'2027-01-04')

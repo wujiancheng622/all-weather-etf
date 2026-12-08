@@ -318,6 +318,61 @@ class GatewayTests(unittest.TestCase):
             notices=sim.notices,
         )
 
+    def test_running_simulation_replacement_survives_cancel_timeout_and_tracks_both_fills(self):
+        clock = self.clock
+        sim = Sim(clock, {SP: 4000})
+        original_id = "1" * 32
+        replacement_id = "2" * 32
+        replacement_calls = []
+        sim.hold.add(SP)
+        original_open = sim.open
+
+        def open_with_replacement(req, timeout):
+            if req.full_url.endswith("/health"):
+                return Response(dict(role="full", connected=True, bridge_version_match=True, write_ready=True,
+                                     simulation_order_replacement_enabled=True))
+            if req.full_url.endswith(f"/{original_id}/cancel"):
+                sim.intents[original_id].update(state="CANCEL_PENDING", reason="BROKER_ORDER_STILL_WORKING",
+                                              cancel_requested_at=clock.now().timestamp())
+                raise URLError("simulated cancellation transport timeout")
+            if req.full_url.endswith("/simulation-replacement"):
+                old = sim.intents[original_id]
+                body = json.loads(req.data)
+                replacement_calls.append(body)
+                new = dict(old, intent_id=replacement_id, request_id=f"sim-replace:{original_id}",
+                           simulation_replaces=original_id, quantity=body["volume"], filled=0)
+                sim.intents[replacement_id] = new
+                sim.fill(new, new["quantity"])
+                sim.fill(old, old["quantity"])
+                return Response(dict(intent_id=replacement_id, status="ACTIVE"), 202)
+            response = original_open(req, timeout)
+            if req.full_url.endswith("/orders") and req.get_method() == "POST":
+                body = json.loads(req.data)
+                order = sim.intents.pop(body["request_id"])
+                order.update(intent_id=original_id)
+                sim.intents[original_id] = order
+                return Response(dict(intent_id=original_id, status="ACTIVE"), 202)
+            return response
+
+        sim.open = open_with_replacement
+        p = sim.plan()
+        publish(self.plan, p)
+        start_quantity = sim.q[SP]
+        state = self.root / "run" / DAY
+        raw = json.loads((Path(__file__).resolve().parents[1] / "config" / "execution.json").read_text())
+        raw["sell_wait_seconds"]=1
+        result = execute(self.plan, state.parent, sim.client, mode="send", now=clock.now,
+                         sleep=clock.sleep, notices=sim.notices, config=raw,
+                         allow_simulation_replacement=True, automatic_simulation_replacement=True)
+        self.assertEqual(len(replacement_calls), 1)
+        self.assertEqual(len(sim.submitted), 1)
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertEqual(result["legs"][SP+"S"]["reason"], "SIM_REPLACEMENT_EXCESS_FILL")
+        self.assertEqual(result["reconciliation"]["status"], "RECONCILED")
+        self.assertEqual(set(r["key"] for r in result["rows"]),
+                         {sim.submitted[0][1]["request_id"], f"sim-replace:{original_id}"})
+        self.assertEqual(sim.q[SP], start_quantity - sum(r["filled"] for r in result["rows"]))
+
     def test_suspension_then_reopen(self):
         sim = Sim(self.clock, {U: -1000})
         sim.behavior[U] = ["broker instrument is suspended from trading"]

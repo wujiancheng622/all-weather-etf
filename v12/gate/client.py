@@ -127,9 +127,14 @@ class GateClient:
             if (method == "GET" and path == f"/strategy-accounts/{self.strategy_id}"
                     and status == 409 and reason in _PENDING_ACCOUNT_REASONS):
                 raise ReconciliationPending("ACCOUNT_RECONCILIATION_PENDING")
-            if method == "POST" and path == f"/strategy-accounts/{self.strategy_id}/orders" and status == 409:
+            order_path = f"/strategy-accounts/{self.strategy_id}/orders"
+            if method == "POST" and status == 409 and (
+                path == order_path or (path.startswith(order_path + "/") and path.endswith("/simulation-replacement"))
+            ):
                 evidence = payload.get("detail") if isinstance(payload, dict) else None
-                _require_shared_rejection_proof(reason, evidence, body["request_id"])
+                expected_id = (body["request_id"] if path == order_path
+                               else "sim-replace:" + path.split("/")[-2])
+                _require_shared_rejection_proof(reason, evidence, expected_id)
             raise Refused(status, reason, classify(status, reason))
         return payload
 
@@ -155,6 +160,14 @@ class GateClient:
             f"/strategy-accounts/{self.strategy_id}/events?" + urllib.parse.urlencode({"day": day}),
         )
 
+    def simulation_replacement_review(self, day, *, reconcile=False):
+        action = "rollover" if reconcile else "review"
+        return self._call(
+            "POST" if reconcile else "GET",
+            f"/strategy-accounts/{self.strategy_id}/simulation-replacement-{action}?"
+            + urllib.parse.urlencode({"day": day}),
+        )
+
     def order(self, intent_id):
         return self._call("GET", f"/strategy-accounts/{self.strategy_id}/orders/{intent_id}")
 
@@ -175,7 +188,16 @@ class GateClient:
 
         202 返回 {intent_id, status, ...}；本地明确拒绝的重放也是 202 但 status=REJECTED、带 reason。
         """
-        payload = self._call("POST", f"/strategy-accounts/{self.strategy_id}/orders", request)
+        path = f"/strategy-accounts/{self.strategy_id}/orders"
+        parent = request.get("simulation_replaces")
+        body = request
+        if parent is not None:
+            if request["request_id"] != f"sim-replace:{parent}":
+                raise ValueError("Wrong simulation replacement identity")
+            path += f"/{parent}/simulation-replacement"
+            body = {key: request[key] for key in
+                    ("volume", "limit_price", "fee_ceiling", "reference_price")}
+        payload = self._call("POST", path, body)
         if isinstance(payload, dict) and payload.get("status") == "REJECTED":
             reason = str(payload.get("reason") or "")
             _require_shared_rejection_proof(reason, payload, request["request_id"])
