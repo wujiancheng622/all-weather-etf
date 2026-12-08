@@ -61,6 +61,55 @@ class DiscoveryPlanTests(unittest.TestCase):
     def scan(self):
         return ann.scan(self.file, REF, "2026-11-03", self.src.fetch, NOW)
 
+    def test_same_day_recovery_keeps_previous_session_targets_and_actual_time(self):
+        state=self.scan()
+        prepare_market(self.settings,state,DAY,self.inputs,fetch=self.bars,now=NOW)
+        original=build_plan(self.inputs,state,self.close_view(),NOW)
+        morning=datetime(2026,11,5,9,40,tzinfo=CN)
+        recovered=build_plan(self.inputs,state,self.close_view(),morning,same_day_recovery=True)
+        for key in ('weights','scale','cash_weight','amounts','sides','prices','reference_shares'):
+            self.assertEqual(recovered[key],original[key])
+        self.assertEqual(recovered['prepared_at'],morning.isoformat())
+        self.assertEqual(recovered['decision_date'],REF)
+        path=self.root/'recovered.json';publish(path,recovered)
+        self.assertEqual(load_plan(path,DAY),recovered)
+        with self.assertRaises(ValueError):build_plan(self.inputs,state,self.close_view(),morning)
+
+    def test_reconstruction_uses_yesterday_prices_and_today_observation_time(self):
+        state=self.scan()
+        prepare_market(self.settings,state,DAY,self.inputs,fetch=self.bars,now=NOW)
+        view=self.close_view()
+        original=build_plan(self.inputs,state,view,NOW)
+        morning=datetime(2026,11,5,9,10,tzinfo=CN)
+        view["broker_observation_at"]=morning.timestamp()
+        view["market_value"]="1"
+        view["economic_equity"]=str(D(view["accounting_cash"])+1)
+        recovered=build_plan(self.inputs,state,view,morning,same_day_recovery=True,
+                             reconstructed_at=morning)
+        self.assertEqual(D(recovered["reference_nav"]),D(original["reference_nav"]))
+        self.assertEqual(recovered["sides"],original["sides"])
+        self.assertEqual(recovered["view_asof"],morning.isoformat())
+        self.assertEqual(recovered["close_source"],"RECONSTRUCTED_UNTRADED")
+        path=self.root/"reconstructed.json";publish(path,recovered)
+        self.assertEqual(load_plan(path,DAY),recovered)
+
+    def test_same_day_recovery_rejects_wrong_day_or_closed_window(self):
+        state=self.scan()
+        prepare_market(self.settings,state,DAY,self.inputs,fetch=self.bars,now=NOW)
+        for when in (NOW,datetime(2026,11,5,14,55,tzinfo=CN)):
+            with self.subTest(when=when),self.assertRaisesRegex(ValueError,'Same-day recovery'):
+                build_plan(self.inputs,state,self.close_view(),when,same_day_recovery=True)
+
+    def test_recovery_loader_rejects_backdated_preparation(self):
+        state=self.scan()
+        prepare_market(self.settings,state,DAY,self.inputs,fetch=self.bars,now=NOW)
+        plan=build_plan(self.inputs,state,self.close_view(),datetime(2026,11,5,9,40,tzinfo=CN),same_day_recovery=True)
+        plan['prepared_at']=NOW.isoformat()
+        from v12.config import digest
+        plan['plan_id']=digest({k:v for k,v in plan.items() if k!='plan_id'})
+        path=self.root/'bad-recovery.json';publish(path,plan)
+        with self.assertRaisesRegex(ValueError,'recovery publication time'):load_plan(path,DAY)
+
     def test_event_table_requires_two_consecutive_identical_reads_with_one_bounded_retry(self):
         original=self.src.fetch
         changed=EMPTY.replace('暂无分红记录','尚无分红记录')
