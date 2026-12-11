@@ -29,7 +29,8 @@ class DailyCycleTests(unittest.TestCase):
             if not first<=day<=last:continue
             close=5.0 if day in ('2026-11-04','2026-11-05') or i%2 else 5.04
             result.append(dict(time=int(datetime.combine(datetime.fromisoformat(day).date(),time(15),CN).timestamp()*1000),
-                               open=close,close=close,low=close,high=close,volume=10000))
+                               open=close,close=close,low=close,high=close,
+                               preClose=result[-1]["close"] if result else close,volume=10000))
         return result
 
     def nightly(self,reference,day):

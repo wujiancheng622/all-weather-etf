@@ -4,6 +4,7 @@ Pagination and the independent dividend/split table check follow R5 workflow_dis
 
 import argparse
 from datetime import date, datetime, time
+from decimal import Decimal, ROUND_HALF_UP
 from html.parser import HTMLParser
 import json
 import os
@@ -25,6 +26,64 @@ ACTION = re.compile(
     "分红|红利发放|权益分派|收益分配|除息|除权|拆分|分拆|折算|缩份|份额合并|份额转换|更正|修订.*分配"
 )
 EMPTY_TABLE = re.compile("暂无|尚无|没有.*(分红|拆分)|未进行.*(分红|拆分)")
+
+# Issuer-verified historical rows that do not add events to the frozen ledger.
+HISTORICAL_DIVIDENDS = {
+    "512100.SH/dividend/2025-01-14": (
+        "2025-01-15", "2025-01-20", "0.37",
+        "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2025-01-10/512100_20250110_TKLR.pdf",
+    ),
+    "512100.SH/dividend/2026-01-16": (
+        "2026-01-19", "2026-01-22", "0.41",
+        "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-01-14/512100_20260114_6DR4.pdf",
+    ),
+}
+HISTORICAL_SPLITS = {
+    "512100.SH/split/2022-09-02": (
+        "0.36555",
+        "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2022-09-05/512100_20220905_1_UJdHwEYe.pdf",
+    ),
+    "518880.SH/split/2013-07-24": (
+        "0.37761358", "https://www.huaan.com.cn/funds/518880/index.shtml",
+    ),
+}
+
+
+def table_terms(item):
+    """Normalize only the known numeric display field; preserve all other columns."""
+    fields = dict(item.get("fields", {}))
+    if item["kind"] == "dividend":
+        column, pattern = "每10份分红", r"每10份派现金([0-9]{1,12}(?:\.[0-9]{1,12})?)元"
+    elif item["kind"] == "split":
+        column, pattern = "拆分折算比例", r"1\s*[:：]\s*([0-9]{1,12}(?:\.[0-9]{1,12})?)"
+    else:
+        return None
+    match = re.fullmatch(pattern, fields.pop(column, ""))
+    if not match:
+        return None
+    number = Decimal(match[1])
+    return (fields, number) if number > 0 else None
+
+
+def historical_source(key, item):
+    terms = table_terms(item)
+    if terms is None:
+        return None
+    fields, number = terms
+    day = item["date"]
+    year = {"年份": day[:4] + "年"}
+    if key in HISTORICAL_DIVIDENDS:
+        ex, payment, cash, source = HISTORICAL_DIVIDENDS[key]
+        if fields == {**year, "权益登记日": day, "除息日": ex, "分红发放日": payment}:
+            return source if number == Decimal(cash) else None
+    if key in HISTORICAL_SPLITS:
+        ratio, source = HISTORICAL_SPLITS[key]
+        if fields == {**year, "拆分折算日": day, "拆分类型": "份额折算"}:
+            exact = Decimal(ratio)
+            unit = Decimal(1).scaleb(number.as_tuple().exponent)
+            if number == exact or (unit <= Decimal("0.0001") and number == exact.quantize(unit, rounding=ROUND_HALF_UP)):
+                return source
+    return None
 
 
 def read(path):
@@ -213,6 +272,8 @@ def scan(path, through, baseline, fetch=fetch_public, now=None):
         pending = dict(old.get("pending", {}))
         changes = []
         decisions = old.get("decisions", {})
+        format_only = set()
+        previously_pending = {candidate["id"] for candidate in pending.values()}
         for key in sorted(set(entries) | set(previous)):
             current = entries.get(key)
             before = previous.get(key)
@@ -242,6 +303,24 @@ def scan(path, through, baseline, fetch=fetch_public, now=None):
             pending[rev] = dict(id=key, change="removed" if not current else "review", item=item)
             if date_review:
                 pending[rev].update(publication_date_review=True, discovered_at=when.isoformat())
+            if current and before and key not in previously_pending:
+                terms = table_terms(current)
+                if terms is not None and terms == table_terms(before):
+                    format_only.add(rev)
+        for rev, candidate in list(pending.items()):
+            key, item = candidate["id"], candidate["item"]
+            if candidate["change"] == "removed" or key not in entries or item != entries[key]:
+                continue
+            if rev in format_only:
+                evidence = {"table_source": item["source"], "note": "Display-only change"}
+            else:
+                source = historical_source(key, item) if item["date"] <= baseline else None
+                if not source:
+                    continue
+                evidence = {"official_source": source, "note": "Matches verified historical terms"}
+            decisions.setdefault(rev, dict(code=item["code"], id=key, event=None,
+                                           reviewed_at=when.isoformat(), **evidence))
+            del pending[rev]
         state.update(
             entries=entries,
             pending=pending,

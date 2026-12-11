@@ -28,7 +28,8 @@ class OpeningTests(unittest.TestCase):
         self.settings=dict(start=DAY,calendar=self.dates)
         def bars(code,first,last):
             return [dict(time=datetime.combine(pd.Timestamp(d).date(),time(15),CN).timestamp()*1000,
-                         open=5+.04*(i%2),close=5+.04*(i%2),low=5+.04*(i%2),high=5+.04*(i%2),volume=200)
+                         open=5+.04*(i%2),close=5+.04*(i%2),low=5+.04*(i%2),high=5+.04*(i%2),
+                         preClose=5+.04*(max(0,i-1)%2),volume=200)
                     for i,d in enumerate(self.dates[:-1])]
         self.inputs=self.root/'inputs'
         prepare_market(self.settings,self.notices,DAY,self.inputs,fetch=bars,now=NOW)

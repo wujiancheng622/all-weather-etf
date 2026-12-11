@@ -111,6 +111,7 @@ def prepare_market(settings, notices, day, out, *, fetch=history_bars, now=None)
                 raise ValueError(f"{code}: invalid date {trade_day}")
             bars[trade_day] = row
         previous = None
+        reviewed_halt_action = False
         changes = []
         for d in days:
             event = by_key.get((k, d), {})
@@ -144,7 +145,14 @@ def prepare_market(settings, notices, day, out, *, fetch=history_bars, now=None)
             if close <= 0:
                 raise ValueError(f"{code}: invalid share basis")
             if previous is not None:
+                if row is not None and not halt and not event:
+                    reference = money(row.get("preClose"), f"{code} {d} previous-close reference")
+                    if reference <= 0 or (not reviewed_halt_action and abs(reference - previous) > D(".0005")):
+                        raise ValueError(f"{code} {d}: unexplained ex-rights reference; review corporate action")
                 changes.append(float((close * factor + cash) / previous - 1))
+            # The first quote after a reviewed action during a halt can use
+            # the exchange's ex-rights reference instead of our halt valuation.
+            reviewed_halt_action = bool(halt and (event or reviewed_halt_action))
             previous = close
         returns[k] = changes
         refs[code] = float(previous)

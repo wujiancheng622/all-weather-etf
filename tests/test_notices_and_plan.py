@@ -6,6 +6,7 @@ from decimal import Decimal as D
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 import numpy as np
 import pandas as pd
@@ -60,6 +61,45 @@ class DiscoveryPlanTests(unittest.TestCase):
 
     def scan(self):
         return ann.scan(self.file, REF, "2026-11-03", self.src.fetch, NOW)
+
+    def test_verified_history_and_display_precision_do_not_change_plan_terms(self):
+        rows = {}
+
+        def put(code, kind, day, **fields):
+            key = f"{code}/{kind}/{day}"
+            rows[key] = dict(code=code, kind=kind, date=day, relevant=True,
+                             fields=fields, revision=ann.digest(fields),
+                             source="https://example.org/event-table")
+            return key
+
+        def dividend(day, ex, payment, cash):
+            return put("512100.SH", "dividend", day, 年份=day[:4] + "年", 权益登记日=day,
+                       除息日=ex, 分红发放日=payment, 每10份分红=f"每10份派现金{cash}元")
+
+        def split(code, day, ratio):
+            return put(code, "split", day, 年份=day[:4] + "年", 拆分折算日=day,
+                       拆分类型="份额折算", 拆分折算比例=ratio)
+
+        original = put("518880.SH", "split", "2017-01-01", 拆分折算比例="1:1.05")
+        with patch.object(ann, "fund_index", side_effect=lambda code, fetch: {
+            key: row for key, row in rows.items() if row["code"] == code
+        }):
+            base = ann.terms_identity(self.scan(), REF, NOW)
+            put("518880.SH", "split", "2017-01-01", 拆分折算比例="1：1.0500")
+            dividend("2025-01-14", "2025-01-15", "2025-01-20", "0.3700")
+            dividend("2026-01-16", "2026-01-19", "2026-01-22", "0.4100")
+            split("512100.SH", "2022-09-02", "1:0.3656")
+            split("518880.SH", "2013-07-24", "1:0.3776")
+            self.assertEqual(ann.terms_identity(self.scan(), REF, NOW), base)
+
+            changed_date = dividend("2026-01-16", "2026-01-19", "2026-01-23", "0.4100")
+            changed_cash = dividend("2025-01-14", "2025-01-15", "2025-01-20", "0.3701")
+            changed_ratio = split("512100.SH", "2022-09-02", "1:0.3657")
+            new = split("518880.SH", "2026-11-04", "1:0.3776")
+            del rows[original]
+            pending = self.scan()["pending"]
+            self.assertEqual({p["id"] for p in pending.values()},
+                             {changed_date, changed_cash, changed_ratio, new, original})
 
     def test_same_day_recovery_keeps_previous_session_targets_and_actual_time(self):
         state=self.scan()
@@ -140,6 +180,7 @@ class DiscoveryPlanTests(unittest.TestCase):
                     close=price,
                     low=price,
                     high=price,
+                    preClose=result[-1]["close"] if result else price,
                     volume=200,
                 )
             )
@@ -287,11 +328,48 @@ class DiscoveryPlanTests(unittest.TestCase):
                 for row in rows[:-2]:
                     for field in ("open", "close", "low", "high"):
                         row[field] *= 2
+                for i in range(1, len(rows)):
+                    rows[i]["preClose"] = rows[i - 1]["close"]
             return rows
 
         prepare_market(cfg, state, DAY, self.inputs, fetch=bars, now=NOW)
         r = pd.read_csv(self.inputs / "returns.csv", index_col=0)
         np.testing.assert_allclose(r.gold, r.sp500)
+
+    def test_unreviewed_ex_rights_gap_blocks_input_publication(self):
+        state = self.scan()
+
+        def bars(*args):
+            rows = self.bars(*args)
+            if args[0] == CODES["nasdaq"]:
+                last = rows[-1]
+                for field in ("open", "close", "low", "high", "preClose"):
+                    last[field] /= 5
+            return rows
+
+        with self.assertRaisesRegex(ValueError, r"513100\.SH .*unexplained ex-rights reference"):
+            prepare_market(self.settings, state, DAY, self.inputs, fetch=bars, now=NOW)
+        self.assertFalse(self.inputs.exists())
+
+    def test_reviewed_split_during_halt_accepts_exchange_reference_on_resumption(self):
+        code, day = CODES["gold"], self.dates[-3]
+        cfg = {**self.settings,
+               "confirmed_halts": {day: {code: {"source": "fixture", "known_at": day + "T15:00:00+08:00"}}},
+               "splits": [dict(key="gold", effective_date=day, new_shares_per_old_share=2)]}
+
+        def bars(*args):
+            rows = self.bars(*args)
+            if args[0] == code:
+                rows.pop(-2)
+                for row in rows[:-1]:
+                    for field in ("open", "close", "low", "high", "preClose"):
+                        row[field] *= 2
+                rows[-1]["preClose"] = rows[-2]["close"] / 2 + .01
+            return rows
+
+        prepare_market(cfg, self.scan(), DAY, self.inputs, fetch=bars, now=NOW)
+        returns = pd.read_csv(self.inputs / "returns.csv", index_col=0)
+        self.assertEqual(returns.loc[day, "gold"], 0)
 
     def test_closing_equity_and_strict_buffer(self):
         state = self.scan()
